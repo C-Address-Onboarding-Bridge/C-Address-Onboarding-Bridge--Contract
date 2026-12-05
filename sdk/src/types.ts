@@ -234,6 +234,30 @@ export interface FeeTier {
 }
 
 /**
+ * Result of {@link OnboardingBridgeSDK.calculateFee}: the flat-rate fee and
+ * net amount for a hypothetical gross transfer.
+ */
+export interface CalculatedFee {
+  /** Fee charged, in the asset's smallest unit. */
+  fee: bigint;
+  /** Amount delivered to the recipient after the fee. */
+  net: bigint;
+}
+
+/**
+ * Result of {@link OnboardingBridgeSDK.getEffectiveFee}: the resolved fee rate
+ * after volume tiers and the per-asset cap, plus the resulting fee and net.
+ */
+export interface EffectiveFee {
+  /** Resolved fee rate in basis points. */
+  effectiveFeeBps: number;
+  /** Fee charged, in the asset's smallest unit. */
+  fee: bigint;
+  /** Amount delivered to the recipient after the fee. */
+  net: bigint;
+}
+
+/**
  * Options for creating a timelocked C-address funding entry via
  * {@link OnboardingBridgeSDK.fundCAddressTimelocked}.
  */
@@ -463,7 +487,9 @@ export interface ExecuteMetaFundOptions {
  * address via {@link OnboardingBridgeSDK.reclaimTokens}.
  *
  * Admin only. Intended as an emergency recovery mechanism — reclaims the
- * contract's raw token balance minus any accrued fees for that asset.
+ * contract's reclaimable token balance for that asset. The reclaimable amount
+ * is the raw token balance minus accrued fees, minus funds locked in active
+ * timelocks, and minus the cross-chain reserve.
  *
  * @example
  * ```ts
@@ -480,7 +506,7 @@ export interface ReclaimTokensOptions {
   /** Amount to reclaim, in the token's smallest unit. */
   amount: string;
 
-  /** Destination G-address that will receive the reclaimed tokens. */
+  /** Destination G-address or C-address that will receive the reclaimed tokens. */
   to: string;
 
   /**
@@ -850,12 +876,6 @@ export interface RelayerManagementOptions {
 }
 
 // ---------------------------------------------------------------------------
-// C-address creation
-// ---------------------------------------------------------------------------
-
-
-
-// ---------------------------------------------------------------------------
 // Swap-and-bridge
 // ---------------------------------------------------------------------------
 
@@ -864,9 +884,10 @@ export interface RelayerManagementOptions {
  *
  * The bridge contract will:
  * 1. Pull `sourceAmount` of `sourceAsset` from `source`.
- * 2. Route it through `swapRoute` (an ordered list of DEX pool addresses).
+ * 2. Swap it through the single whitelisted DEX pool in `swapRoute`.
  * 3. Deduct the protocol fee in `targetAsset`.
- * 4. Credit the net `targetAsset` amount to `target`.
+ * 4. Credit the net `targetAsset` amount to `target`, reverting with
+ *    `SlippageExceeded` if that net amount is below `minTargetAmount`.
  *
  * @example
  * ```ts
@@ -906,15 +927,19 @@ export interface FundCAddressWithSwapOptions {
   sourceAmount: string;
 
   /**
-   * Minimum acceptable `targetAsset` amount after the swap.
-   * The transaction reverts with `SlippageExceeded` if the DEX returns less.
+   * Minimum acceptable `targetAsset` amount the target receives after the
+   * swap and the protocol fee are applied.
+   * The transaction reverts with `SlippageExceeded` if the post-fee net
+   * amount is less.
    * Set this to protect against price manipulation or large slippage.
    */
   minTargetAmount: string;
 
   /**
-   * Ordered list of DEX pool contract addresses through which the swap is routed.
-   * Each pool must implement `swap(min_amount_out: i128, to: Address) → i128`.
+   * Exactly one whitelisted DEX pool contract address. The contract only
+   * supports single-hop swaps and rejects any other length with
+   * `MultiHopNotSupported` (#43); the SDK rejects it before submitting.
+   * The pool must implement `swap(min_amount_out: i128, to: Address) → i128`.
    */
   swapRoute: string[];
 
@@ -1025,4 +1050,82 @@ export interface CostEstimate {
    * Useful for UI feedback — if this is high, the RPC may be under load.
    */
   executionTimeMs: number;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #884: pause / blocklist / allowlist administration
+// ---------------------------------------------------------------------------
+
+/**
+ * Options shared by the administrative write methods (pause, unpause,
+ * blocklist and allowlist mutations).
+ */
+export interface AdminWriteOptions {
+  /**
+   * Optional replay-protection nonce forwarded to the contract as a `u64`.
+   * Omit (or pass `undefined`) to send `void` and let the contract decide.
+   */
+  nonce?: number | bigint;
+}
+
+/** Options for {@link OnboardingBridgeSDK.addToBlocklist}. */
+export interface BlocklistOptions extends AdminWriteOptions {
+  /** Address to add to the blocklist. */
+  address: string;
+}
+
+/** Options for {@link OnboardingBridgeSDK.removeFromBlocklist}. */
+export interface RemoveFromBlocklistOptions extends AdminWriteOptions {
+  /** Address to remove from the blocklist. */
+  address: string;
+}
+
+/** Options for {@link OnboardingBridgeSDK.addToAllowlist}. */
+export interface AllowlistOptions extends AdminWriteOptions {
+  /** Address to add to the allowlist. */
+  address: string;
+}
+
+/** Options for {@link OnboardingBridgeSDK.removeFromAllowlist}. */
+export interface RemoveFromAllowlistOptions extends AdminWriteOptions {
+  /** Address to remove from the allowlist. */
+  address: string;
+}
+
+/** Options for {@link OnboardingBridgeSDK.setAllowlistMode}. */
+export interface SetAllowlistModeOptions extends AdminWriteOptions {
+  /** `true` to enable allowlist enforcement, `false` to disable it. */
+  enabled: boolean;
+}
+
+/** Result of {@link OnboardingBridgeSDK.getAllowlistMode}. */
+export interface AllowlistMode {
+  /** `true` when the contract only accepts allowlisted addresses. */
+  enabled: boolean;
+}
+
+/**
+ * TTL configuration returned by {@link OnboardingBridgeSDK.queryTtlConfig}.
+ * All values are in ledgers.
+ */
+export interface TtlConfig {
+  /** Configurable cap for instance-storage TTL extensions. */
+  maxInstanceTtl: number;
+  /** Configurable cap for persistent-storage TTL extensions. */
+  maxPersistentTtl: number;
+  /** Contract constant `MAX_ALLOWED_TTL`; neither cap can exceed it. */
+  hardCeiling: number;
+  /** Contract constant `CRITICAL_ENTRY_TTL_THRESHOLD`. */
+  criticalThreshold: number;
+}
+
+/**
+ * Options for {@link OnboardingBridgeSDK.fundCrosschainReserve} and
+ * {@link OnboardingBridgeSDK.withdrawCrosschainReserve}.
+ */
+export interface CrosschainReserveOptions {
+  /** Whitelisted token contract address. */
+  asset: string;
+  /** Amount in the asset's smallest unit (positive `i128`). */
+  amount: string | number | bigint;
 }

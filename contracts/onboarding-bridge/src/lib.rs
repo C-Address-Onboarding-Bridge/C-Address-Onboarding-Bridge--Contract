@@ -45,30 +45,23 @@
 //! 1. **Sequential nonce** (`DataKey::Nonce`) — optional `nonce: Option<u64>` parameter
 //!    on every mutating function. Pass `None` to skip (standard Stellar transaction
 //!    replay protection applies). Pass `Some(n)` to enforce strict ordering.
-//! 2. **Auth-entry nonce** (`DataKey::UsedAuthNonce`) — used by `verify_auth_entry` to
+//! 2. **Auth-entry nonce** (`DataKey::AuthNonce`) — used by `verify_auth_entry` to
 //!    permanently burn a `(source, nonce)` pair within a ledger-sequence window, preventing
-//!    Soroban authorization-entry reuse.
+//!    Soroban authorization-entry reuse. A single per-source counter records the next
+//!    expected nonce; every nonce below it is considered used.
+//!
+//! Meta-transactions (`execute_meta_fund`) use a third, unordered scheme: any
+//! unused `(source, nonce)` pair is accepted and nonce ordering is not enforced.
 
 #![no_std]
-// TODO(next-bounty): both allows below cover a backlog left by the first bounty
-// programme, not a decision to stop linting. CI runs clippy with `-D warnings`,
-// so without these the whole job fails on known, pre-existing findings and never
-// reaches anything new.
-//
-// `dead_code`: ~24 storage helpers, constants and one struct field (fee tiers,
-// timelock entries, relayer thresholds, auth nonces, pool whitelist, loyalty
-// tokens) were written but never wired into a public contract function. They are
-// the unfinished half of those features -- implement the callers, then drop this.
-//
 // `clippy::too_many_arguments`: three funding entry points take 8-10 arguments.
 // Narrowing them means changing the public contract ABI, which is not a cleanup.
-#![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Bytes,
-    BytesN, Env, IntoVal, Map, Vec,
+    BytesN, Env, IntoVal, Map, Val, Vec,
 };
 
 // ---------------------------------------------------------------------------
@@ -80,12 +73,24 @@ use soroban_sdk::{
 /// Every public function that can fail returns `Result<_, BridgeError>`.
 /// Callers should match on these variants to distinguish recoverable from
 /// unrecoverable conditions.
-// The Soroban spec format caps error enums at 50 cases (SCSpecUdtErrorEnumV0
-// `cases<50>`). This enum already carries 52 live on-chain codes whose numeric
-// values must stay stable, so exporting the spec would panic at macro time.
-// `export = false` keeps every discriminant and its TryFrom<Error> mapping
-// intact; only the unused spec entry is omitted.
-#[contracterror(export = false)]
+///
+/// # 50-case limit
+///
+/// `#[contracterror]` expands to a `TryFrom<u32>` match over every variant and
+/// the Soroban spec caps that at 50 cases; exceeding it makes the macro panic
+/// with `LengthExceedsMax` and the crate stops building. Keep this enum at
+/// **50 variants or fewer** — `error_variant_count_is_within_spec_limit` in
+/// `tests.rs` fails with a readable message when the limit is exceeded.
+///
+/// # Retired discriminants (never reuse)
+///
+/// These values were removed to stay under the limit. They must never be
+/// assigned to a new variant, because clients match on the numeric code:
+///
+/// * `23` — `AuthNonceAlreadyUsed` (unreachable: `consume_auth_nonce` rejects a
+///   stale nonce with `DuplicateNonce` before the used-nonce set is consulted).
+/// * `24` — `AuthNonceExpired` (merged into `TransactionExpired`).
+#[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BridgeError {
     /// Contract has not been initialized yet. Call `initialize` first.
@@ -129,14 +134,13 @@ pub enum BridgeError {
     TimelockNotFound = 19,
     /// The timelock's `release_time` has not been reached yet.
     TimelockNotMatured = 20,
-    /// `release_time` is in the past, or `cliff_time` is after `release_time`.
+    /// `release_time` is in the past, more than `MAX_TIMELOCK_DELAY_SECONDS`
+    /// in the future, or `cliff_time` is after `release_time`.
     InvalidReleaseTime = 21,
     /// The caller is not authorized to perform this action (e.g. double-claim).
     Unauthorized = 22,
-    /// The auth-entry nonce supplied to `verify_auth_entry` has already been used.
-    AuthNonceAlreadyUsed = 23,
-    /// The current ledger sequence is outside the `[valid_after, valid_before)` window.
-    AuthNonceExpired = 24,
+    // Discriminants 23 (`AuthNonceAlreadyUsed`) and 24 (`AuthNonceExpired`) are
+    // retired — see the enum-level docs. Do not reuse them.
     /// `execute_upgrade` was called but no upgrade has been scheduled.
     UpgradeNotScheduled = 25,
     /// The `expected_hash` passed to `execute_upgrade` does not match the scheduled hash.
@@ -145,7 +149,8 @@ pub enum BridgeError {
     UpgradeTimelockActive = 27,
     /// The scheduled upgrade's execution window has elapsed.
     UpgradeTimelockExpired = 50,
-    // Issue #23: max withdraw per tx
+    /// A fee withdrawal exceeds the per-call cap or the rolling-window cap
+    /// configured by `set_max_withdraw_per_window`.
     WithdrawExceedsLimit = 28,
     /// An arithmetic operation overflowed i128 bounds.
     Overflow = 29,
@@ -194,9 +199,18 @@ pub enum BridgeError {
     TooManyFeeTiers = 51,
     /// Cross-chain payouts exceed the admin-funded liquidity reserve.
     InsufficientCrossChainReserve = 52,
-    /// The contract-wide daily outflow cap for an asset has been reached.
-    AssetDailyLimitExceeded = 53,
-    // Next free discriminant: 54. Always take the next unused value here and
+    /// A pending upgrade already exists; call `cancel_upgrade` before
+    /// scheduling a replacement.
+    UpgradeAlreadyScheduled = 53,
+    /// The supplied 32-byte value is not a valid (non-weak) Ed25519 public key.
+    InvalidPubkey = 54,
+    /// The effective fee exceeds the caller-supplied `max_fee_bps` cap.
+    FeeExceedsMaxFeeBps = 55,
+    /// A basis-point rate exceeds `FEE_DENOMINATOR` (10 000).
+    InvalidFeeBps = 56,
+    /// A pending admin or fee-collector proposal has passed its expiry ledger.
+    PendingTransferExpired = 57,
+    // Next free discriminant: 58. Always take the next unused value here and
     // never renumber an existing variant — clients match on these values.
 }
 
@@ -229,7 +243,6 @@ pub enum DataKey {
     Nonce(Address),
     ReferralRate,
     // Extended variants used throughout the contract
-    Config,
     AssetStats(Address),
     Relayer(BytesN<32>),
     RelayerCount,
@@ -239,17 +252,23 @@ pub enum DataKey {
     /// Cumulative gross outflow for an asset within the current UTC day.
     AssetDailyUsage(Address, u64),
     FeeTiers,
+    // Issue #1086: per-asset fee tiers, with `FeeTiers` as the global fallback.
+    FeeTiersFor(Address),
     SourceBridgedVolume(Address, Address),
     LoyaltyToken,
     LoyaltyAmountPerFund,
+    // Issue #1080: proportional loyalty reward configuration
+    LoyaltyRewardBps,
+    LoyaltyMinQualifyingAmount,
     TimelockId,
     Timelock(u64),
     UserDeposit(Address, Address),
     MaxInstanceTtl,
     MaxPersistentTtl,
     BridgeConfig,
-    // Issue #95: per-address auth nonce counter and used-nonce set
+    // Issue #95: per-address auth nonce counter (nonces below it are used)
     AuthNonce(Address),
+    // Deprecated: superseded by `AuthNonce`; kept so the enum layout is stable.
     UsedAuthNonce(Address, u64),
     // Issue #72: timelocked upgrade path
     PendingUpgrade,
@@ -258,12 +277,24 @@ pub enum DataKey {
     PendingAdmin,
     // Issue #22: two-phase fee collector transfer
     PendingFeeCollector,
+    // Issue #1093: admin that proposed the pending admin/fee-collector handoff
+    PendingAdminProposer,
+    PendingFeeCollectorProposer,
     // Issue #23: max withdraw per tx
     MaxWithdrawPerTx,
+    // Issue #1088: rolling-window withdrawal cap and per-asset usage
+    MaxWithdrawPerWindow,
+    WithdrawWindowUsage(Address),
+    // Issue #1086: per-asset max withdraw per tx, `MaxWithdrawPerTx` is the
+    // global fallback.
+    MaxWithdrawPerTxFor(Address),
     // Issue #24: reentrancy guard flag
     Entered,
     // Minimum transfer amount for funded transfers
     MinimumAmount,
+    // Issue #1086: per-asset minimum transfer amount, `MinimumAmount` is the
+    // global fallback.
+    MinimumAmountFor(Address),
     // Issue #30: commit-reveal counter and entries
     CommitmentId,
     Commitment(u64),
@@ -273,12 +304,23 @@ pub enum DataKey {
     // accept meta-transaction signatures from.
     MetaSigner(Address),
     Deactivated,
+    // Issue #1114: address the contract was emergency-migrated to.
+    MigratedTo,
     // Admin-managed whitelist of DEX pool addresses usable in `swap_route`.
     PoolWhitelist,
     AssetWhitelistEntry(Address),
     PoolWhitelistEntry(Address),
     RelayerSet,
+    // Issue #897: paginated enumeration indexes and lengths for the per-key
+    // whitelist entries, plus the relayer set size cap.
+    AssetWhitelistIndex(u32),
+    AssetWhitelistLen,
+    PoolWhitelistIndex(u32),
+    PoolWhitelistLen,
     CrossChainReserve(Address),
+    // Issue #1099: every asset that ever had counters or a cross-chain
+    // reserve, so `emergency_migrate` can export de-whitelisted assets.
+    KnownAssets,
 }
 
 // ---------------------------------------------------------------------------
@@ -292,7 +334,9 @@ const MAX_BATCH_SIZE: u32 = 100;
 /// / `find_current_tier` scan the full tier list linearly on every funding
 /// call, so this bounds the per-call cost of that scan.
 const MAX_FEE_TIERS: u32 = 50;
-const MAX_ALLOWED_TTL: u32 = 3_110_400; // ~1 year in ledgers (5s/ledger)
+/// Maximum TTL in ledgers (~180 days at 5 s/ledger). Matches the network's
+/// `max_entry_ttl` limit.
+const MAX_ALLOWED_TTL: u32 = 3_110_400;
 /// Minimum configurable value for `MaxInstanceTtl` / `MaxPersistentTtl`.
 ///
 /// Without a floor, an admin setting either max to `0` would make
@@ -300,17 +344,38 @@ const MAX_ALLOWED_TTL: u32 = 3_110_400; // ~1 year in ledgers (5s/ledger)
 /// effectively disables TTL extension and risks near-term expiry of all
 /// instance (or persistent) data. Set to roughly one week of ledgers
 /// (5 s/ledger) — comfortably above `CRITICAL_ENTRY_TTL_THRESHOLD`.
+///
+/// The explicit public extenders always extend to the requested TTL, so this
+/// floor only bounds the configured maxima and the requested values.
 const MIN_ALLOWED_TTL: u32 = 120_960;
 const CRITICAL_ENTRY_TTL_THRESHOLD: u32 = 100_000;
 /// Minimum ledgers that must pass before a scheduled upgrade becomes executable (~24 h at 5 s/ledger).
 const UPGRADE_TIMELOCK_LEDGERS: u32 = 17_280;
+/// TTL applied to per-day `DailyUsage` temporary entries: one day of ledgers
+/// (17 280 at 5 s/ledger) plus a margin so the counter outlives the day it
+/// tracks and then expires naturally.
+const DAILY_USAGE_TTL_LEDGERS: u32 = 17_280 + 1_000;
 /// Maximum ledgers an upgrade remains executable after its timelock elapses (~24 h at 5 s/ledger).
 const UPGRADE_EXECUTION_WINDOW_LEDGERS: u32 = UPGRADE_TIMELOCK_LEDGERS;
 /// Minimum ledgers between commit_fund and reveal_fund (~25 s at 5 s/ledger).
 const COMMIT_REVEAL_MIN_DELAY_LEDGERS: u32 = 5;
+/// Ledgers a pending admin / fee-collector proposal stays acceptable (~7 days at 5 s/ledger).
+const PENDING_TRANSFER_EXPIRY_LEDGERS: u32 = 120_960;
 /// Size of the stack buffer used to hold an address's strkey while hashing it.
 /// Soroban strkeys are 56 bytes; anything longer is rejected rather than copied.
 const MAX_STRKEY_LEN: usize = 64;
+/// Domain tag prepended to the cross-chain relayer attestation payload.
+///
+/// Binds every signature to this payload format, so attestations produced for
+/// an older format (or another protocol) can never be replayed here.
+const CROSSCHAIN_DOMAIN_TAG: &[u8] = b"onboarding_bridge_crosschain_v2";
+/// Maximum delay between `now` and a timelock's `release_time` (~10 years).
+const MAX_TIMELOCK_DELAY_SECONDS: u64 = 10 * 365 * 86_400;
+/// Grace period after `release_time` during which only `target` may claim a
+/// timelock. Once it elapses, `source` may reclaim the unclaimed entry.
+const RECLAIM_GRACE_SECONDS: u64 = 365 * 86_400;
+/// Length of the rolling window used by `max_withdraw_per_window` (24 h).
+const WITHDRAW_WINDOW_SECONDS: u64 = 86_400;
 
 // ---------------------------------------------------------------------------
 // Structs
@@ -367,8 +432,8 @@ pub struct MigrationAssetState {
     pub counters: AssetCounters,
     pub fee_cap_bps: u32,
     pub crosschain_reserve: i128,
-    pub asset_daily_limit: i128,
-    pub default_source_daily_limit: i128,
+    /// Whether the asset is still on the whitelist at migration time.
+    pub whitelisted: bool,
 }
 
 /// A volume-based fee tier.
@@ -414,10 +479,37 @@ pub struct TimelockEntry {
     pub amount: i128,
     /// Unix timestamp (seconds) after which `claim_timelocked` may be called.
     pub release_time: u64,
-    /// Optional cliff timestamp; informational only in the current implementation.
+    /// Unix timestamp (seconds) before which nothing may be claimed. `0` means
+    /// no cliff: vesting starts at deposit time.
     pub cliff_time: u64,
-    /// Set to `true` once `claim_timelocked` has been successfully called.
+    /// Gross amount already released by previous `claim_timelocked` calls.
+    pub claimed_amount: i128,
+    /// Set to `true` once the full `amount` has been released.
     pub claimed: bool,
+    /// Set to `true` once `cancel_timelocked` or `reclaim_timelocked` has
+    /// refunded the entry to `source`.
+    pub cancelled: bool,
+}
+
+/// Gross amount of `entry` that has vested at `now`.
+///
+/// Vesting is linear between `cliff_time` (or the deposit time when
+/// `cliff_time == 0`) and `release_time`. Before the cliff nothing has vested;
+/// at or after `release_time` the whole amount has vested.
+fn vested_amount(entry: &TimelockEntry, now: u64) -> i128 {
+    if now >= entry.release_time {
+        return entry.amount;
+    }
+    let start = entry.cliff_time;
+    if start == 0 || now < start {
+        return 0;
+    }
+    let elapsed = (now - start) as i128;
+    let duration = (entry.release_time - start) as i128;
+    if duration <= 0 {
+        return entry.amount;
+    }
+    entry.amount * elapsed / duration
 }
 
 /// A scheduled WASM upgrade waiting for its timelock to elapse.
@@ -429,6 +521,16 @@ pub struct PendingUpgrade {
     /// Ledger sequence at or after which `execute_upgrade` may be called.
     pub executable_after_ledger: u32,
     /// Ledger sequence after which the scheduled upgrade can no longer be executed.
+    pub expires_after_ledger: u32,
+}
+
+/// A pending admin or fee-collector handoff awaiting acceptance.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingTransfer {
+    /// Address that must accept the role.
+    pub address: Address,
+    /// Ledger sequence at or after which the proposal can no longer be accepted.
     pub expires_after_ledger: u32,
 }
 
@@ -490,24 +592,51 @@ fn clear_pending_upgrade(env: &Env) {
 }
 
 fn save_pending_admin(env: &Env, addr: &Address) {
-    env.storage().instance().set(&DataKey::PendingAdmin, addr);
+    let pending = PendingTransfer {
+        address: addr.clone(),
+        expires_after_ledger: env
+            .ledger()
+            .sequence()
+            .saturating_add(PENDING_TRANSFER_EXPIRY_LEDGERS),
+    };
+    env.storage().instance().set(&DataKey::PendingAdmin, &pending);
 }
 
-fn read_pending_admin(env: &Env) -> Option<Address> {
+fn read_pending_admin(env: &Env) -> Option<PendingTransfer> {
     env.storage().instance().get(&DataKey::PendingAdmin)
 }
 
 fn remove_pending_admin(env: &Env) {
     env.storage().instance().remove(&DataKey::PendingAdmin);
+    env.storage()
+        .instance()
+        .remove(&DataKey::PendingAdminProposer);
+}
+
+fn save_pending_admin_proposer(env: &Env, addr: &Address) {
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingAdminProposer, addr);
+}
+
+fn read_pending_admin_proposer(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::PendingAdminProposer)
 }
 
 fn save_pending_fee_collector(env: &Env, addr: &Address) {
+    let pending = PendingTransfer {
+        address: addr.clone(),
+        expires_after_ledger: env
+            .ledger()
+            .sequence()
+            .saturating_add(PENDING_TRANSFER_EXPIRY_LEDGERS),
+    };
     env.storage()
         .instance()
-        .set(&DataKey::PendingFeeCollector, addr);
+        .set(&DataKey::PendingFeeCollector, &pending);
 }
 
-fn read_pending_fee_collector(env: &Env) -> Option<Address> {
+fn read_pending_fee_collector(env: &Env) -> Option<PendingTransfer> {
     env.storage().instance().get(&DataKey::PendingFeeCollector)
 }
 
@@ -515,6 +644,21 @@ fn remove_pending_fee_collector(env: &Env) {
     env.storage()
         .instance()
         .remove(&DataKey::PendingFeeCollector);
+    env.storage()
+        .instance()
+        .remove(&DataKey::PendingFeeCollectorProposer);
+}
+
+fn save_pending_fee_collector_proposer(env: &Env, addr: &Address) {
+    env.storage()
+        .instance()
+        .set(&DataKey::PendingFeeCollectorProposer, addr);
+}
+
+fn read_pending_fee_collector_proposer(env: &Env) -> Option<Address> {
+    env.storage()
+        .instance()
+        .get(&DataKey::PendingFeeCollectorProposer)
 }
 
 fn save_max_withdraw_per_tx(env: &Env, amount: i128) {
@@ -528,6 +672,56 @@ fn read_max_withdraw_per_tx(env: &Env) -> i128 {
         .instance()
         .get(&DataKey::MaxWithdrawPerTx)
         .unwrap_or(0)
+}
+
+fn save_max_withdraw_per_window(env: &Env, amount: i128) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MaxWithdrawPerWindow, &amount);
+}
+
+fn read_max_withdraw_per_window(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxWithdrawPerWindow)
+        .unwrap_or(0)
+}
+
+/// Returns the amount already withdrawn for `asset` inside the current
+/// rolling window, resetting the counter when the window has elapsed.
+fn read_withdraw_window_usage(env: &Env, asset: &Address) -> (u64, i128) {
+    let key = DataKey::WithdrawWindowUsage(asset.clone());
+    let now = env.ledger().timestamp();
+    match env.storage().temporary().get::<_, (u64, i128)>(&key) {
+        Some((start, used)) if now < start.saturating_add(WITHDRAW_WINDOW_SECONDS) => (start, used),
+        _ => (now, 0),
+    }
+}
+
+fn save_withdraw_window_usage(env: &Env, asset: &Address, start: u64, used: i128) {
+    let key = DataKey::WithdrawWindowUsage(asset.clone());
+    env.storage().temporary().set(&key, &(start, used));
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, WITHDRAW_WINDOW_SECONDS, WITHDRAW_WINDOW_SECONDS);
+}
+
+/// Stores the per-asset max withdraw per tx. `None` clears the override so the
+/// asset falls back to the global `MaxWithdrawPerTx` value.
+fn save_asset_max_withdraw_per_tx(env: &Env, asset: &Address, amount: Option<i128>) {
+    let key = DataKey::MaxWithdrawPerTxFor(asset.clone());
+    match amount {
+        Some(amount) => env.storage().instance().set(&key, &amount),
+        None => env.storage().instance().remove(&key),
+    }
+}
+
+/// Per-asset max withdraw per tx, falling back to the global value.
+fn read_asset_max_withdraw_per_tx(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MaxWithdrawPerTxFor(asset.clone()))
+        .unwrap_or_else(|| read_max_withdraw_per_tx(env))
 }
 
 fn read_bridge_config(env: &Env) -> BridgeConfigData {
@@ -551,6 +745,55 @@ fn read_bridge_config(env: &Env) -> BridgeConfigData {
         })
 }
 
+/// One-time migration from the legacy `Admin` / `FeeCollector` / `FeeBps`
+/// instance keys to the packed `BridgeConfig` entry.
+///
+/// Contracts deployed before `BridgeConfig` existed only have the legacy keys.
+/// This folds them into `BridgeConfig` (the single source of truth) and removes
+/// the legacy entries so they can never go stale again. It is idempotent: once
+/// `BridgeConfig` exists the function is a no-op.
+fn migrate_legacy_config(env: &Env) -> Result<bool, BridgeError> {
+    if env.storage().instance().has(&DataKey::BridgeConfig) {
+        return Ok(false);
+    }
+    let admin: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::Admin)
+        .ok_or(BridgeError::NotInitialized)?;
+    let fee_collector: Address = env
+        .storage()
+        .instance()
+        .get(&DataKey::FeeCollector)
+        .ok_or(BridgeError::NotInitialized)?;
+    let fee_bps: u32 = env.storage().instance().get(&DataKey::FeeBps).unwrap_or(0);
+    let paused = env
+        .storage()
+        .instance()
+        .get(&DataKey::Paused)
+        .unwrap_or(false);
+    let allowlist_mode = env
+        .storage()
+        .instance()
+        .get(&DataKey::AllowlistMode)
+        .unwrap_or(false);
+
+    save_bridge_config(
+        env,
+        &BridgeConfigData {
+            admin,
+            fee_collector,
+            fee_bps,
+            paused,
+            allowlist_mode,
+        },
+    );
+    env.storage().instance().remove(&DataKey::Admin);
+    env.storage().instance().remove(&DataKey::FeeCollector);
+    env.storage().instance().remove(&DataKey::FeeBps);
+    Ok(true)
+}
+
 fn save_bridge_config(env: &Env, cfg: &BridgeConfigData) {
     env.storage().instance().set(&DataKey::BridgeConfig, cfg);
 }
@@ -569,12 +812,22 @@ fn read_max_persistent_ttl(env: &Env) -> u32 {
         .unwrap_or(MAX_ALLOWED_TTL)
 }
 
-fn persistent_ttl_request(ttl: u32, configured_max: u32) -> Result<(u32, u32), BridgeError> {
+/// Validates an explicit TTL request and returns the TTL to extend to.
+///
+/// Explicit extenders always extend to the requested TTL, so the extension
+/// threshold is the TTL itself (the entry is extended whenever its current
+/// TTL is below the requested value).
+fn persistent_ttl_request(ttl: u32, configured_max: u32) -> Result<u32, BridgeError> {
     if ttl < MIN_ALLOWED_TTL {
         return Err(BridgeError::InvalidTtl);
     }
-    let max_ttl = ttl.min(configured_max);
-    Ok((max_ttl, max_ttl / 4))
+    Ok(ttl.min(configured_max))
+}
+
+/// Extends `key` to `ttl` and returns the resulting TTL.
+fn extend_persistent_key(env: &Env, key: &DataKey, ttl: u32) -> u32 {
+    env.storage().persistent().extend_ttl(key, ttl, ttl);
+    env.storage().persistent().get_ttl(key)
 }
 
 fn extend_instance_ttl(env: &Env) {
@@ -614,21 +867,19 @@ fn increment_user_deposit(
     let key = DataKey::UserDeposit(source.clone(), asset.clone());
     let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
     let updated = safe_math::safe_add(current, amount)?;
-    env.storage().persistent().set(&key, &updated);
+    persist(env, &key, &updated);
     Ok(())
 }
 
+/// Writes the admin into the single authoritative `BridgeConfig` entry.
+///
+/// Legacy `DataKey::Admin` is no longer written; `read_admin` falls back to it
+/// only for contracts deployed before `BridgeConfig` existed.
 #[inline(never)]
 fn save_admin(env: &Env, admin: &Address) {
-    env.storage().instance().set(&DataKey::Admin, admin);
-    if let Some(mut config) = env
-        .storage()
-        .instance()
-        .get::<_, BridgeConfigData>(&DataKey::BridgeConfig)
-    {
-        config.admin = admin.clone();
-        save_bridge_config(env, &config);
-    }
+    let mut config = read_bridge_config(env);
+    config.admin = admin.clone();
+    save_bridge_config(env, &config);
 }
 
 #[inline(never)]
@@ -641,17 +892,15 @@ fn read_admin(env: &Env) -> Address {
         .unwrap_or_else(|| panic_with_error!(env, BridgeError::NotInitialized))
 }
 
+/// Writes the fee collector into the single authoritative `BridgeConfig` entry.
+///
+/// Legacy `DataKey::FeeCollector` is no longer written; `read_fee_collector`
+/// falls back to it only for contracts deployed before `BridgeConfig` existed.
 #[inline(never)]
 fn save_fee_collector(env: &Env, addr: &Address) {
-    env.storage().instance().set(&DataKey::FeeCollector, addr);
-    if let Some(mut config) = env
-        .storage()
-        .instance()
-        .get::<_, BridgeConfigData>(&DataKey::BridgeConfig)
-    {
-        config.fee_collector = addr.clone();
-        save_bridge_config(env, &config);
-    }
+    let mut config = read_bridge_config(env);
+    config.fee_collector = addr.clone();
+    save_bridge_config(env, &config);
 }
 
 #[inline(never)]
@@ -714,6 +963,26 @@ fn read_minimum_amount(env: &Env) -> i128 {
         .unwrap_or(0)
 }
 
+/// Stores the per-asset minimum amount. `None` clears the override so the asset
+/// falls back to the global `MinimumAmount` value.
+#[inline(never)]
+fn save_asset_minimum_amount(env: &Env, asset: &Address, amount: Option<i128>) {
+    let key = DataKey::MinimumAmountFor(asset.clone());
+    match amount {
+        Some(amount) => env.storage().instance().set(&key, &amount),
+        None => env.storage().instance().remove(&key),
+    }
+}
+
+/// Per-asset minimum amount, falling back to the global value.
+#[inline(never)]
+fn read_asset_minimum_amount(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MinimumAmountFor(asset.clone()))
+        .unwrap_or_else(|| read_minimum_amount(env))
+}
+
 fn check_initialized(env: &Env) -> Result<(), BridgeError> {
     if !read_initialized(env) {
         return Err(BridgeError::NotInitialized);
@@ -733,6 +1002,10 @@ fn set_paused(env: &Env, paused: bool) {
 
 fn is_deactivated(env: &Env) -> bool {
     env.storage().instance().has(&DataKey::Deactivated)
+}
+
+fn read_migrated_to(env: &Env) -> Option<Address> {
+    env.storage().instance().get(&DataKey::MigratedTo)
 }
 
 fn check_not_deactivated(env: &Env) -> Result<(), BridgeError> {
@@ -764,7 +1037,50 @@ fn calculate_fee(amount: i128, fee_bps: u32) -> Result<i128, BridgeError> {
     }
     let bps = fee_bps as i128;
     let product = safe_math::safe_mul(amount, bps)?;
-    safe_math::safe_div(product, FEE_DENOMINATOR)
+    // #1079: round the fee up so that splitting a payment into many small
+    // entries cannot floor the fee to zero. Any positive amount charged a
+    // non-zero fee_bps pays at least 1 unit.
+    let quotient = safe_math::safe_div(product, FEE_DENOMINATOR)?;
+    let remainder = product - quotient * FEE_DENOMINATOR;
+    if remainder > 0 {
+        Ok(quotient + 1)
+    } else {
+        Ok(quotient)
+    }
+}
+
+/// Splits `total_fee` across `weights` proportionally, rounding each share up
+/// and giving any leftover to the last non-zero weight so the shares always
+/// sum exactly to `total_fee`. Used by batch funding so that the fee is
+/// computed on the batch aggregate and cannot be reduced by splitting entries.
+fn allocate_fee(total_fee: i128, weights: &[i128]) -> Result<Vec<i128>, BridgeError> {
+    let mut shares = Vec::with_capacity(weights.len());
+    let mut weight_total: i128 = 0;
+    for weight in weights.iter() {
+        weight_total = safe_math::safe_add(weight_total, *weight)?;
+    }
+    let mut allocated: i128 = 0;
+    let mut last_non_zero: Option<usize> = None;
+    for (i, weight) in weights.iter().enumerate() {
+        if *weight <= 0 || weight_total <= 0 {
+            shares.push(0);
+            continue;
+        }
+        let product = safe_math::safe_mul(total_fee, *weight)?;
+        let quotient = safe_math::safe_div(product, weight_total)?;
+        let remainder = product - quotient * weight_total;
+        let share = if remainder > 0 { quotient + 1 } else { quotient };
+        allocated = safe_math::safe_add(allocated, share)?;
+        last_non_zero = Some(i);
+        shares.push(share);
+    }
+    if let Some(i) = last_non_zero {
+        let excess = allocated - total_fee;
+        if excess > 0 {
+            shares[i] -= excess;
+        }
+    }
+    Ok(shares)
 }
 
 fn is_blocked(env: &Env, addr: &Address) -> bool {
@@ -801,23 +1117,87 @@ fn check_access(env: &Env, target: &Address) -> Result<(), BridgeError> {
     Ok(())
 }
 
-#[inline(never)]
-fn read_whitelist(env: &Env) -> Map<Address, bool> {
-    env.storage()
-        .instance()
-        .get(&DataKey::AssetWhitelist)
-        .unwrap_or_else(|| Map::new(env))
+/// Access check for the *source* side of a funding path.
+///
+/// The blocklist always gates sources. Allowlist mode gates sources too, so a
+/// non-allowlisted account cannot move funds through the bridge while the
+/// allowlist is enabled.
+fn check_party_access(env: &Env, party: &Address) -> Result<(), BridgeError> {
+    check_access(env, party)
 }
 
-#[inline(never)]
-fn save_whitelist(env: &Env, whitelist: &Map<Address, bool>) {
+// Issue #897: whitelists live in per-key persistent entries so that the cost of
+// a membership check is independent of how many assets/pools are whitelisted.
+// Enumeration is served by a paginated index (`*WhitelistIndex(i)`), and removal
+// is O(1) via swap-and-pop on that index.
+
+fn is_asset_whitelisted(env: &Env, asset: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .get(&DataKey::AssetWhitelistEntry(asset.clone()))
+        .unwrap_or(false)
+}
+
+fn asset_whitelist_len(env: &Env) -> u32 {
     env.storage()
         .instance()
-        .set(&DataKey::AssetWhitelist, whitelist);
+        .get(&DataKey::AssetWhitelistLen)
+        .unwrap_or(0u32)
+}
+
+fn asset_whitelist_index(env: &Env, i: u32) -> Option<Address> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::AssetWhitelistIndex(i))
+}
+
+fn set_asset_whitelisted(env: &Env, asset: &Address, present: bool) -> bool {
+    let was_present = is_asset_whitelisted(env, asset);
+    if present && !was_present {
+        let len = asset_whitelist_len(env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AssetWhitelistEntry(asset.clone()), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::AssetWhitelistIndex(len), asset);
+        env.storage()
+            .instance()
+            .set(&DataKey::AssetWhitelistLen, &(len + 1));
+    } else if !present && was_present {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::AssetWhitelistEntry(asset.clone()));
+        let len = asset_whitelist_len(env);
+        let mut found: Option<u32> = None;
+        for i in 0..len {
+            if asset_whitelist_index(env, i).as_ref() == Some(asset) {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = found {
+            let last = len - 1;
+            if i != last {
+                if let Some(moved) = asset_whitelist_index(env, last) {
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::AssetWhitelistIndex(i), &moved);
+                }
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::AssetWhitelistIndex(last));
+            env.storage()
+                .instance()
+                .set(&DataKey::AssetWhitelistLen, &last);
+        }
+    }
+    was_present
 }
 
 fn check_asset_whitelisted(env: &Env, asset: &Address) -> Result<(), BridgeError> {
-    if !read_whitelist(env).get(asset.clone()).unwrap_or(false) {
+    if !is_asset_whitelisted(env, asset) {
         return Err(BridgeError::AssetNotWhitelisted);
     }
     Ok(())
@@ -825,23 +1205,73 @@ fn check_asset_whitelisted(env: &Env, asset: &Address) -> Result<(), BridgeError
 
 // fund_c_address_with_swap must not invoke arbitrary caller-supplied pool
 // addresses. Mirrors the asset whitelist pattern above.
-#[inline(never)]
-fn read_pool_whitelist(env: &Env) -> Map<Address, bool> {
+fn is_pool_whitelisted(env: &Env, pool: &Address) -> bool {
     env.storage()
-        .instance()
-        .get(&DataKey::PoolWhitelist)
-        .unwrap_or_else(|| Map::new(env))
+        .persistent()
+        .get(&DataKey::PoolWhitelistEntry(pool.clone()))
+        .unwrap_or(false)
 }
 
-#[inline(never)]
-fn save_pool_whitelist(env: &Env, whitelist: &Map<Address, bool>) {
+fn pool_whitelist_len(env: &Env) -> u32 {
     env.storage()
         .instance()
-        .set(&DataKey::PoolWhitelist, whitelist);
+        .get(&DataKey::PoolWhitelistLen)
+        .unwrap_or(0u32)
+}
+
+fn pool_whitelist_index(env: &Env, i: u32) -> Option<Address> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PoolWhitelistIndex(i))
+}
+
+fn set_pool_whitelisted(env: &Env, pool: &Address, present: bool) -> bool {
+    let was_present = is_pool_whitelisted(env, pool);
+    if present && !was_present {
+        let len = pool_whitelist_len(env);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolWhitelistEntry(pool.clone()), &true);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolWhitelistIndex(len), pool);
+        env.storage()
+            .instance()
+            .set(&DataKey::PoolWhitelistLen, &(len + 1));
+    } else if !present && was_present {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PoolWhitelistEntry(pool.clone()));
+        let len = pool_whitelist_len(env);
+        let mut found: Option<u32> = None;
+        for i in 0..len {
+            if pool_whitelist_index(env, i).as_ref() == Some(pool) {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = found {
+            let last = len - 1;
+            if i != last {
+                if let Some(moved) = pool_whitelist_index(env, last) {
+                    env.storage()
+                        .persistent()
+                        .set(&DataKey::PoolWhitelistIndex(i), &moved);
+                }
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::PoolWhitelistIndex(last));
+            env.storage()
+                .instance()
+                .set(&DataKey::PoolWhitelistLen, &last);
+        }
+    }
+    was_present
 }
 
 fn check_pool_whitelisted(env: &Env, pool: &Address) -> Result<(), BridgeError> {
-    if !read_pool_whitelist(env).get(pool.clone()).unwrap_or(false) {
+    if !is_pool_whitelisted(env, pool) {
         return Err(BridgeError::PoolNotWhitelisted);
     }
     Ok(())
@@ -859,13 +1289,6 @@ fn read_asset_counters(env: &Env, asset: &Address) -> AssetCounters {
         })
 }
 
-fn increment_locked_timelock(env: &Env, asset: &Address, amount: i128) -> Result<(), BridgeError> {
-    let mut c = read_asset_counters(env, asset);
-    c.locked_timelock = safe_math::safe_add(c.locked_timelock, amount)?;
-    save_asset_counters(env, asset, &c);
-    Ok(())
-}
-
 fn decrement_locked_timelock(env: &Env, asset: &Address, amount: i128) -> Result<(), BridgeError> {
     let mut c = read_asset_counters(env, asset);
     c.locked_timelock = safe_math::safe_sub(c.locked_timelock, amount)?;
@@ -874,9 +1297,32 @@ fn decrement_locked_timelock(env: &Env, asset: &Address, amount: i128) -> Result
 }
 
 fn save_asset_counters(env: &Env, asset: &Address, counters: &AssetCounters) {
+    persist(env, &DataKey::AssetStats(asset.clone()), counters);
+    track_known_asset(env, asset);
+}
+
+/// Records `asset` in the `KnownAssets` set the first time it is seen.
+///
+/// `emergency_migrate` iterates this set so assets that were removed from the
+/// whitelist but still hold fees, timelocks or a cross-chain reserve are not
+/// dropped from the migration snapshot.
+fn track_known_asset(env: &Env, asset: &Address) {
+    let mut known: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&DataKey::KnownAssets)
+        .unwrap_or_else(|| Vec::new(env));
+    if !known.contains(asset.clone()) {
+        known.push_back(asset.clone());
+        env.storage().instance().set(&DataKey::KnownAssets, &known);
+    }
+}
+
+fn read_known_assets(env: &Env) -> Vec<Address> {
     env.storage()
-        .persistent()
-        .set(&DataKey::AssetStats(asset.clone()), counters);
+        .instance()
+        .get(&DataKey::KnownAssets)
+        .unwrap_or_else(|| Vec::new(env))
 }
 
 fn read_accrued_fees(env: &Env, asset: &Address) -> i128 {
@@ -890,13 +1336,32 @@ fn read_crosschain_reserve(env: &Env, asset: &Address) -> i128 {
         .unwrap_or(0)
 }
 
-fn write_crosschain_reserve(env: &Env, asset: &Address, amount: i128) {
-    let key = DataKey::CrossChainReserve(asset.clone());
-    env.storage().persistent().set(&key, &amount);
+/// Balance of `asset` held by the contract that is not ring-fenced for
+/// accrued fees, timelocked deposits, or the cross-chain liquidity reserve.
+fn reserved_balance(env: &Env, asset: &Address) -> Result<i128, BridgeError> {
+    let balance = token::Client::new(env, asset).balance(&env.current_contract_address());
+    let counters = read_asset_counters(env, asset);
+    safe_math::safe_sub(
+        safe_math::safe_sub(
+            safe_math::safe_sub(balance, counters.accrued_fees)?,
+            counters.locked_timelock,
+        )?,
+        read_crosschain_reserve(env, asset),
+    )
+}
+
+/// Persist a hot entry and bump its TTL so it never expires under activity.
+fn persist<V: IntoVal<Env, Val>>(env: &Env, key: &DataKey, value: &V) {
+    env.storage().persistent().set(key, value);
     let max_ttl = read_max_persistent_ttl(env);
     env.storage()
         .persistent()
-        .extend_ttl(&key, max_ttl / 4, max_ttl);
+        .extend_ttl(key, max_ttl / 4, max_ttl);
+}
+
+fn write_crosschain_reserve(env: &Env, asset: &Address, amount: i128) {
+    persist(env, &DataKey::CrossChainReserve(asset.clone()), &amount);
+    track_known_asset(env, asset);
 }
 
 fn increment_crosschain_reserve(
@@ -922,13 +1387,6 @@ fn decrement_crosschain_reserve(
     Ok(())
 }
 
-fn increment_accrued_fees(env: &Env, asset: &Address, amount: i128) -> Result<(), BridgeError> {
-    let mut c = read_asset_counters(env, asset);
-    c.accrued_fees = safe_math::safe_add(c.accrued_fees, amount)?;
-    save_asset_counters(env, asset, &c);
-    Ok(())
-}
-
 fn decrement_accrued_fees(env: &Env, asset: &Address, amount: i128) -> Result<(), BridgeError> {
     let mut c = read_asset_counters(env, asset);
     c.accrued_fees = safe_math::safe_sub(c.accrued_fees, amount)?;
@@ -940,26 +1398,8 @@ fn read_total_bridged(env: &Env, asset: &Address) -> i128 {
     read_asset_counters(env, asset).total_bridged
 }
 
-fn increment_total_bridged(env: &Env, asset: &Address, amount: i128) -> Result<(), BridgeError> {
-    let mut c = read_asset_counters(env, asset);
-    c.total_bridged = safe_math::safe_add(c.total_bridged, amount)?;
-    save_asset_counters(env, asset, &c);
-    Ok(())
-}
-
 fn read_total_fees_collected(env: &Env, asset: &Address) -> i128 {
     read_asset_counters(env, asset).total_fees_collected
-}
-
-fn increment_total_fees_collected(
-    env: &Env,
-    asset: &Address,
-    amount: i128,
-) -> Result<(), BridgeError> {
-    let mut c = read_asset_counters(env, asset);
-    c.total_fees_collected = safe_math::safe_add(c.total_fees_collected, amount)?;
-    save_asset_counters(env, asset, &c);
-    Ok(())
 }
 
 /// Atomically update all three counters in a single storage read+write
@@ -1002,9 +1442,7 @@ fn consume_nonce(env: &Env, caller: &Address, nonce: Option<u64>) -> Result<(), 
         if n != stored {
             return Err(BridgeError::DuplicateNonce);
         }
-        env.storage()
-            .persistent()
-            .set(&DataKey::Nonce(caller.clone()), &(stored + 1));
+        persist(env, &DataKey::Nonce(caller.clone()), &(stored + 1));
     }
     Ok(())
 }
@@ -1017,7 +1455,7 @@ fn consume_nonce(env: &Env, caller: &Address, nonce: Option<u64>) -> Result<(), 
 //   1. Binds the nonce to the current contract ID (implicitly — stored under this
 //      contract's own persistent storage, keyed by source address).
 //   2. Checks that the current ledger sequence is within the caller-supplied window.
-//   3. Records the (source, nonce) pair as used, preventing replay in any future
+//   3. Advances the per-source counter, preventing replay in any future
 //      transaction regardless of ledger sequence.
 //   4. Emits `AuthUsed(source, nonce)` so off-chain indexers can track usage.
 
@@ -1029,25 +1467,18 @@ fn read_auth_nonce(env: &Env, source: &Address) -> u64 {
 }
 
 fn is_auth_nonce_used(env: &Env, source: &Address, nonce: u64) -> bool {
-    env.storage()
-        .persistent()
-        .get(&DataKey::UsedAuthNonce(source.clone(), nonce))
-        .unwrap_or(false)
+    // The counter is the single source of truth: every nonce below it has been
+    // consumed, so no per-nonce entry needs to be stored.
+    nonce < read_auth_nonce(env, source)
 }
 
 fn mark_auth_nonce_used(env: &Env, source: &Address, nonce: u64) -> Result<(), BridgeError> {
-    env.storage()
-        .persistent()
-        .set(&DataKey::UsedAuthNonce(source.clone(), nonce), &true);
     // Advance the per-address counter so clients can always discover the next
     // expected nonce without scanning storage.
-    let current = read_auth_nonce(env, source);
-    if nonce >= current {
-        let next = nonce.checked_add(1).ok_or(BridgeError::Overflow)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::AuthNonce(source.clone()), &next);
-    }
+    let next = nonce.checked_add(1).ok_or(BridgeError::Overflow)?;
+    env.storage()
+        .persistent()
+        .set(&DataKey::AuthNonce(source.clone()), &next);
     Ok(())
 }
 
@@ -1070,20 +1501,18 @@ fn consume_auth_nonce(
     // 1. Ledger-sequence window check (guards against stale / premature replays)
     let seq = env.ledger().sequence();
     if seq < valid_after_ledger || seq >= valid_before_ledger {
-        return Err(BridgeError::AuthNonceExpired);
+        return Err(BridgeError::TransactionExpired);
     }
 
-    // 2. Enforce monotonic sequencing before checking the used-nonce set.
-    if nonce != read_auth_nonce(env, source) {
+    // 2. Enforce monotonic sequencing. A nonce below the counter has already
+    //    been consumed; a nonce above it skips ahead.
+    let current = read_auth_nonce(env, source);
+    // (`AuthNonceAlreadyUsed` is retired; both cases report `DuplicateNonce`.)
+    if nonce != current {
         return Err(BridgeError::DuplicateNonce);
     }
 
-    // 3. Used-nonce check (prevents exact replay of this (source, nonce) pair)
-    if is_auth_nonce_used(env, source, nonce) {
-        return Err(BridgeError::AuthNonceAlreadyUsed);
-    }
-
-    // 4. Mark as used and advance the per-address counter
+    // 3. Mark as used by advancing the per-address counter
     mark_auth_nonce_used(env, source, nonce)?;
 
     // 4. Emit AuthUsed event for off-chain indexers
@@ -1121,7 +1550,18 @@ fn is_relayer(env: &Env, pubkey: &BytesN<32>) -> bool {
         .unwrap_or(false)
 }
 
-fn add_relayer(env: &Env, pubkey: &BytesN<32>) {
+/// Rejects 32-byte values that are not valid, non-weak Ed25519 public keys.
+fn validate_pubkey(pubkey: &BytesN<32>) -> Result<(), BridgeError> {
+    let verifying_key =
+        VerifyingKey::from_bytes(&pubkey.to_array()).map_err(|_| BridgeError::InvalidPubkey)?;
+    if verifying_key.is_weak() {
+        return Err(BridgeError::InvalidPubkey);
+    }
+    Ok(())
+}
+
+fn add_relayer(env: &Env, pubkey: &BytesN<32>) -> Result<(), BridgeError> {
+    validate_pubkey(pubkey)?;
     if !is_relayer(env, pubkey) {
         env.storage()
             .persistent()
@@ -1135,6 +1575,7 @@ fn add_relayer(env: &Env, pubkey: &BytesN<32>) {
             .instance()
             .set(&DataKey::RelayerCount, &(relayer_count(env) + 1));
     }
+    Ok(())
 }
 
 fn read_relayer_set(env: &Env) -> Vec<BytesN<32>> {
@@ -1205,6 +1646,15 @@ fn save_relayer_threshold(env: &Env, threshold: u32) {
         .set(&DataKey::RelayerThreshold, &threshold);
 }
 
+/// Derives the replay-protection nonce for a cross-chain event:
+/// `sha256(chain_id_be4 || tx_hash)`.
+fn derive_crosschain_nonce(env: &Env, chain_id: u32, tx_hash: &BytesN<32>) -> BytesN<32> {
+    let mut preimage = soroban_sdk::Bytes::new(env);
+    preimage.extend_from_array(&chain_id.to_be_bytes());
+    preimage.append(&tx_hash.clone().into());
+    env.crypto().sha256(&preimage).into()
+}
+
 fn is_nonce_used(env: &Env, nonce: &BytesN<32>) -> bool {
     env.storage()
         .persistent()
@@ -1240,125 +1690,62 @@ fn read_source_daily_limit(env: &Env, source: &Address, asset: &Address) -> i128
         .unwrap_or(0)
 }
 
-fn has_source_daily_limit(env: &Env, source: &Address, asset: &Address) -> bool {
-    env.storage()
-        .persistent()
-        .has(&DataKey::SourceDailyLimit(source.clone(), asset.clone()))
-}
+/// Length of one rolling-window bucket, in seconds.
+const DAILY_WINDOW_BUCKET_SECS: u64 = 3_600;
 
-fn save_asset_daily_limit(env: &Env, asset: &Address, limit: i128) {
-    let key = DataKey::AssetDailyLimit(asset.clone());
-    env.storage().persistent().set(&key, &limit);
-    extend_persistent_config_ttl(env, &key);
-}
+/// Number of hourly buckets that make up the rolling 24-hour window.
+const DAILY_WINDOW_BUCKETS: u64 = 24;
 
-fn read_asset_daily_limit(env: &Env, asset: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::AssetDailyLimit(asset.clone()))
-        .unwrap_or(0)
-}
-
-fn save_default_source_daily_limit(env: &Env, asset: &Address, limit: i128) {
-    let key = DataKey::DefaultSourceDailyLimit(asset.clone());
-    env.storage().persistent().set(&key, &limit);
-    extend_persistent_config_ttl(env, &key);
-}
-
-fn read_default_source_daily_limit(env: &Env, asset: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::DefaultSourceDailyLimit(asset.clone()))
-        .unwrap_or(0)
-}
-
-fn effective_source_daily_limit(env: &Env, source: &Address, asset: &Address) -> i128 {
-    if has_source_daily_limit(env, source, asset) {
-        read_source_daily_limit(env, source, asset)
-    } else {
-        read_default_source_daily_limit(env, asset)
-    }
-}
-
+/// Index of the hourly bucket containing `timestamp`.
 fn current_day(env: &Env) -> u64 {
-    env.ledger().timestamp() / 86_400
+    env.ledger().timestamp() / DAILY_WINDOW_BUCKET_SECS
 }
 
-fn read_asset_daily_usage(env: &Env, asset: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::AssetDailyUsage(asset.clone(), current_day(env)))
-        .unwrap_or(0)
+/// Sums the usage recorded in the rolling 24-hour window ending at the current
+/// hourly bucket. At most [`DAILY_WINDOW_BUCKETS`] buckets are read, so the
+/// per-call cost stays bounded regardless of how long the pair has been active.
+fn rolling_window_usage(env: &Env, source: &Address, asset: &Address, bucket: u64) -> i128 {
+    let mut total: i128 = 0;
+    let first = bucket.saturating_sub(DAILY_WINDOW_BUCKETS - 1);
+    for b in first..=bucket {
+        let key = DataKey::DailyUsage(source.clone(), asset.clone(), b);
+        let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+        total = total.saturating_add(used);
+    }
+    total
 }
 
-fn read_source_daily_usage(env: &Env, source: &Address, asset: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::DailyUsage(
-            source.clone(),
-            asset.clone(),
-            current_day(env),
-        ))
-        .unwrap_or(0)
-}
-
-fn limit_update(
+/// Enforces the rolling 24-hour daily limit for `(source, asset)` and records
+/// `amount` against the current hourly bucket.
+///
+/// Usage is recorded even when no limit is configured (`limit == 0`), so a
+/// limit set later in the window immediately accounts for volume already
+/// bridged. The extra writes are bounded (one bucket per call) and are pruned
+/// implicitly: buckets older than the window are never read again.
+fn check_daily_limit(
     env: &Env,
     key: DataKey,
     limit: i128,
     amount: i128,
-    error: BridgeError,
-) -> Result<Option<(DataKey, i128)>, BridgeError> {
-    if limit == 0 {
-        return Ok(None);
-    }
-    let used: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-    let updated = safe_math::safe_add(used, amount)?;
-    if updated > limit {
-        return Err(error);
-    }
-    Ok(Some((key, updated)))
-}
-
-fn check_asset_daily_limit(env: &Env, asset: &Address, amount: i128) -> Result<(), BridgeError> {
-    let limit = read_asset_daily_limit(env, asset);
-    let key = DataKey::AssetDailyUsage(asset.clone(), current_day(env));
-    if let Some((key, updated)) = limit_update(
-        env,
-        key,
-        limit,
-        amount,
-        BridgeError::AssetDailyLimitExceeded,
-    )? {
-        env.storage().persistent().set(&key, &updated);
-    }
-    Ok(())
-}
-
-fn check_daily_limit(
-    env: &Env,
-    source: &Address,
-    asset: &Address,
-    amount: i128,
 ) -> Result<(), BridgeError> {
-    let day = current_day(env);
-    let source_update = limit_update(
-        env,
-        DataKey::DailyUsage(source.clone(), asset.clone(), day),
-        effective_source_daily_limit(env, source, asset),
-        amount,
-        BridgeError::DailyLimitExceeded,
-    )?;
-    let asset_update = limit_update(
-        env,
-        DataKey::AssetDailyUsage(asset.clone(), day),
-        read_asset_daily_limit(env, asset),
-        amount,
-        BridgeError::AssetDailyLimitExceeded,
-    )?;
-    for (key, updated) in [source_update, asset_update].into_iter().flatten() {
-        env.storage().persistent().set(&key, &updated);
+    let limit = read_source_daily_limit(env, source, asset);
+    let bucket = current_day(env);
+    let key = DataKey::DailyUsage(source.clone(), asset.clone(), bucket);
+    let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+    let updated = safe_math::safe_add(used, amount)?;
+    if limit != 0 {
+        let window_used = rolling_window_usage(env, source, asset, bucket);
+        let projected = safe_math::safe_add(window_used, amount)?;
+        if projected > limit {
+            return Err(BridgeError::DailyLimitExceeded);
+        }
     }
+    env.storage().temporary().set(&key, &updated);
+    // Temporary entries are not auto-extended; keep the counter alive for the
+    // remainder of the day (plus a margin) so it expires once the day rolls over.
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, DAILY_USAGE_TTL_LEDGERS, DAILY_USAGE_TTL_LEDGERS);
     Ok(())
 }
 
@@ -1412,7 +1799,8 @@ fn increment_source_bridged_volume(
 ) -> Result<(), BridgeError> {
     let current = read_source_bridged_volume(env, source, asset);
     let updated = safe_math::safe_add(current, amount)?;
-    env.storage().persistent().set(
+    persist(
+        env,
         &DataKey::SourceBridgedVolume(source.clone(), asset.clone()),
         &updated,
     );
@@ -1468,6 +1856,32 @@ fn read_loyalty_amount_per_fund(env: &Env) -> i128 {
         .unwrap_or(0)
 }
 
+fn save_loyalty_reward_bps(env: &Env, bps: &u32) {
+    env.storage()
+        .instance()
+        .set(&DataKey::LoyaltyRewardBps, bps);
+}
+
+fn read_loyalty_reward_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::LoyaltyRewardBps)
+        .unwrap_or(0)
+}
+
+fn save_loyalty_min_qualifying_amount(env: &Env, amount: &i128) {
+    env.storage()
+        .instance()
+        .set(&DataKey::LoyaltyMinQualifyingAmount, amount);
+}
+
+fn read_loyalty_min_qualifying_amount(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::LoyaltyMinQualifyingAmount)
+        .unwrap_or(0)
+}
+
 // Loyalty minting policy: every funding path that pulls tokens from a
 // caller-controlled `source` and delivers them to a `target` mints loyalty
 // tokens to the funder (`source`), matching the advertised "general funding
@@ -1484,27 +1898,48 @@ fn read_loyalty_amount_per_fund(env: &Env) -> i128 {
 /// Mints (transfers) the configured loyalty reward to `recipient`, unless the
 /// contract's loyalty-token reserve is insufficient.
 ///
-/// The contract's loyalty-token balance, less any accrued fees and timelocked
-/// deposits for that asset, is checked before attempting the transfer. If the
-/// available reserve is depleted, minting is skipped and a `LoyaltyMintSkipped`
-/// event is emitted instead of letting the underlying token transfer trap.
-fn mint_loyalty_tokens(env: &Env, recipient: &Address) {
+/// The reward is proportional to the amount actually bridged (issue #1080):
+/// `bridged_amount * reward_bps / 10_000`, where `bridged_amount` is the net
+/// amount delivered to the target. Self-funding (`source == target`) never
+/// earns a reward, and amounts below the configured minimum qualifying amount
+/// are not rewarded, so 1-stroop self-funding loops cannot farm the reserve.
+///
+/// The contract's loyalty-token balance, less any accrued fees, timelocked
+/// deposits, and cross-chain liquidity reserve for that asset, is checked
+/// before attempting the transfer. If the available reserve is depleted,
+/// minting is skipped and a `LoyaltyMintSkipped` event is emitted instead of
+/// letting the underlying token transfer trap.
+///
+/// The transfer itself is attempted with `try_transfer`: if the loyalty token
+/// rejects the transfer (e.g. a failing or panicking token implementation), the
+/// error is swallowed and a `LoyaltyMintFailed` event is emitted, so the
+/// surrounding funding call still succeeds.
+fn mint_loyalty_tokens(env: &Env, recipient: &Address, bridged_amount: i128) {
     if let Some(loyalty_token) = read_loyalty_token(env) {
-        let amount = read_loyalty_amount_per_fund(env);
+        let reward_bps = read_loyalty_reward_bps(env);
+        if reward_bps == 0 || bridged_amount < read_loyalty_min_qualifying_amount(env) {
+            return;
+        }
+        let amount = match calculate_fee(bridged_amount, reward_bps) {
+            Ok(amount) => amount,
+            Err(_) => return,
+        };
         if amount > 0 {
             let token_client = token::Client::new(env, &loyalty_token);
             let contract_addr = env.current_contract_address();
-            let balance = token_client.balance(&contract_addr);
-            let counters = read_asset_counters(env, &loyalty_token);
-            let reserve = balance
-                .saturating_sub(counters.accrued_fees)
-                .saturating_sub(counters.locked_timelock);
+            let reserve = reserved_balance(env, &loyalty_token).unwrap_or(0);
             if reserve < amount {
                 env.events()
                     .publish(("LoyaltyMintSkipped", recipient.clone()), (amount, reserve));
                 return;
             }
-            token_client.transfer(&contract_addr, recipient, &amount);
+            if token_client
+                .try_transfer(&contract_addr, recipient, &amount)
+                .is_err()
+            {
+                env.events()
+                    .publish(("LoyaltyMintFailed", recipient.clone()), amount);
+            }
         }
     }
 }
@@ -1605,7 +2040,21 @@ impl OnboardingBridge {
     // Lifecycle
     // -----------------------------------------------------------------------
 
-    // Constructor removed to allow standard initialize lifecycle
+    /// Contract constructor. Runs atomically with deployment so the instance
+    /// can never be created uninitialised.
+    ///
+    /// Delegates to [`Self::initialize_inner`] with the same argument order as
+    /// the deploy tooling (`scripts/deploy.ts`).
+    pub fn __constructor(
+        env: Env,
+        admin: Address,
+        fee_collector: Address,
+        fee_bps: u32,
+        nonce: Option<u64>,
+        wasm_hash: BytesN<32>,
+    ) -> Result<(), BridgeError> {
+        Self::initialize_inner(env, admin, fee_collector, fee_bps, nonce, wasm_hash)
+    }
 
     /// Initialises the bridge contract. Must be called exactly once before any
     /// other function.
@@ -1704,11 +2153,6 @@ impl OnboardingBridge {
                 allowlist_mode: false,
             },
         );
-        env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage()
-            .instance()
-            .set(&DataKey::FeeCollector, &fee_collector);
-        env.storage().instance().set(&DataKey::FeeBps, &fee_bps);
         save_current_wasm_hash(&env, &wasm_hash);
         mark_initialized(&env);
         extend_instance_ttl(&env);
@@ -1758,7 +2202,7 @@ impl OnboardingBridge {
     ///   `target` is not allowlisted.
     /// * [`BridgeError::AssetNotWhitelisted`] — `asset` has not been added.
     /// * [`BridgeError::DailyLimitExceeded`] — Transfer would exceed `source`'s
-    ///   daily limit for this asset.
+    ///   rolling 24-hour limit for this asset.
     /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
     ///
     /// # Events
@@ -1769,8 +2213,8 @@ impl OnboardingBridge {
     ///
     /// Access checks (`check_access`) are evaluated before `require_auth` so
     /// that blocked/non-allowlisted targets are rejected without consuming the
-    /// caller's authorization budget. The fee is floored (integer division), so
-    /// for very small amounts the effective fee may be 0.
+    /// caller's authorization budget. The fee is rounded up (ceil), so any
+    /// positive amount with a non-zero fee rate pays at least 1 unit.
     ///
     /// # Examples
     ///
@@ -1801,6 +2245,7 @@ impl OnboardingBridge {
         }
 
         check_access(&env, &target)?;
+        check_party_access(&env, &source)?;
         check_asset_whitelisted(&env, &asset)?;
         check_daily_limit(&env, &source, &asset, amount)?;
 
@@ -1821,9 +2266,12 @@ impl OnboardingBridge {
         }
 
         update_asset_counters(&env, &asset, fee, net_amount)?;
+        increment_user_deposit(&env, &source, &asset, amount)?;
         increment_source_bridged_volume(&env, &source, &asset, amount)?;
         extend_instance_ttl(&env);
-        mint_loyalty_tokens(&env, &source);
+        if source != target {
+            mint_loyalty_tokens(&env, &source, net_amount);
+        }
 
         env.events()
             .publish(("CAddressFunded", asset, source, target), (amount, fee));
@@ -1839,8 +2287,8 @@ impl OnboardingBridge {
     /// the entire batch. A single `BatchCompleted` event summarises successes
     /// and failures at the end.
     ///
-    /// Transfers to the same target address are aggregated into a single token
-    /// transfer to reduce fee consumption.
+    /// Each entry is transferred and evented separately, even when several
+    /// entries share the same target address. The fee is computed per entry.
     ///
     /// # Arguments
     ///
@@ -1885,6 +2333,9 @@ impl OnboardingBridge {
     /// blocked, those amounts are returned to `source` at the end of execution.
     /// The validation loop that checks for zero/negative amounts runs before
     /// the initial token pull, so no tokens are moved on validation failures.
+    /// The fee is computed once on the aggregate of the deliverable entries and
+    /// then split proportionally (rounding each share up), so splitting a
+    /// payment into many small entries cannot reduce the total fee.
     ///
     /// # Examples
     ///
@@ -1907,7 +2358,7 @@ impl OnboardingBridge {
         check_not_paused(&env)?;
 
         if targets.len() > MAX_BATCH_SIZE {
-            return Err(BridgeError::TooManyFeeTiers);
+            return Err(BridgeError::BatchTooLarge);
         }
         // #594: reject empty batches — a zero-length call transfers nothing but
         // would still emit BatchCompleted and mint loyalty rewards.
@@ -1923,6 +2374,7 @@ impl OnboardingBridge {
             return Err(BridgeError::MismatchedArrays);
         }
 
+        check_party_access(&env, &source)?;
         check_asset_whitelisted(&env, &asset)?;
 
         // Validate every amount before any tokens move.
@@ -1944,6 +2396,8 @@ impl OnboardingBridge {
                 successful_total = safe_math::safe_add(successful_total, amounts.get(i).unwrap())?;
             }
         }
+        // Issue #1080: self-funding entries never earn loyalty rewards.
+        let mut rewardable_total: i128 = 0;
         check_daily_limit(&env, &source, &asset, successful_total)?;
 
         source.require_auth();
@@ -1961,6 +2415,27 @@ impl OnboardingBridge {
         let mut num_failures: u32 = 0;
         let mut refund_total: i128 = 0;
 
+        // #1079: compute the fee on the aggregate of the entries that will
+        // actually be delivered, then split it proportionally. Charging per
+        // entry would let a caller split a payment into many tiny entries and
+        // pay (almost) no fee.
+        let mut fee_weights: Vec<i128> = Vec::new(&env);
+        for i in 0..targets.len() {
+            let target = targets.get(i).unwrap();
+            let amount = amounts.get(i).unwrap();
+            if check_access(&env, &target).is_err() {
+                fee_weights.push_back(0);
+            } else {
+                fee_weights.push_back(amount);
+            }
+        }
+        let batch_fee = calculate_fee(successful_total, effective_fee_bps)?;
+        let mut weights: Vec<i128> = Vec::new(&env);
+        for weight in fee_weights.iter() {
+            weights.push_back(weight);
+        }
+        let fee_shares = allocate_fee(batch_fee, &weights)?;
+
         for i in 0..targets.len() {
             let target = targets.get(i).unwrap();
             let amount = amounts.get(i).unwrap();
@@ -1974,13 +2449,16 @@ impl OnboardingBridge {
                 continue;
             }
 
-            let fee = calculate_fee(amount, effective_fee_bps)?;
+            let fee = fee_shares.get(i).unwrap();
             let net_amount = safe_math::safe_sub(amount, fee)?;
 
             if net_amount > 0 {
                 token_client.transfer(&contract_addr, &target, &net_amount);
             }
             update_asset_counters(&env, &asset, fee, net_amount)?;
+            if source != target {
+                rewardable_total = safe_math::safe_add(rewardable_total, net_amount)?;
+            }
 
             num_success += 1;
             env.events().publish(
@@ -1998,12 +2476,13 @@ impl OnboardingBridge {
             token_client.transfer(&contract_addr, &source, &refund_total);
         }
 
+        increment_user_deposit(&env, &source, &asset, successful_total)?;
         increment_source_bridged_volume(&env, &source, &asset, successful_total)?;
         extend_instance_ttl(&env);
         // #593: only reward loyalty when at least one transfer succeeded;
         // minting when every entry was blocked/refunded hands out free rewards.
         if num_success > 0 {
-            mint_loyalty_tokens(&env, &source);
+            mint_loyalty_tokens(&env, &source, rewardable_total);
         }
 
         env.events()
@@ -2072,15 +2551,35 @@ impl OnboardingBridge {
     /// Sets a maximum daily transfer limit for a specific `(source, asset)` pair.
     ///
     /// Once set, any `fund_c_address` call from `source` using `asset` that
-    /// would push the day's cumulative volume past `limit_amount` is rejected.
-    /// Set `limit_amount` to `0` to disable the limit entirely.
+    /// would push the cumulative volume of the trailing 24 hours past
+    /// `limit_amount` is rejected. Set `limit_amount` to `0` to disable the
+    /// limit entirely.
+    ///
+    /// The window is rolling, not calendar-based: usage is recorded in hourly
+    /// buckets and a call is measured against the current bucket plus the 23
+    /// preceding ones. A source therefore cannot move twice its limit within
+    /// seconds by straddling a UTC midnight boundary.
+    ///
+    /// Usage is recorded even while no limit is configured, so setting a limit
+    /// mid-window immediately counts volume already bridged in the trailing
+    /// 24 hours.
+    ///
+    /// # Which amount counts
+    ///
+    /// * `fund_c_address` — the gross amount pulled from `source`.
+    /// * `fund_c_address_with_swap` — two limits are enforced: the gross
+    ///   `source_amount` against the `(source, source_asset)` limit, and the
+    ///   gross `received_amount` produced by the swap (before the fee is
+    ///   deducted) against the `(source, target_asset)` limit. Net-of-fee
+    ///   amounts are never used, so a `target_asset` limit cannot be bypassed
+    ///   by swapping into it.
     ///
     /// # Arguments
     ///
     /// * `source` (`Address`) — The address whose daily throughput is being capped.
     /// * `asset` (`Address`) — The asset the limit applies to.
-    /// * `limit_amount` (`i128`) — Maximum gross tokens allowed per calendar day
-    ///   (UTC, measured in ledger timestamp / 86 400). Use `0` to disable.
+    /// * `limit_amount` (`i128`) — Maximum gross tokens allowed in any rolling
+    ///   24-hour window (hourly buckets of 3 600 seconds). Use `0` to disable.
     /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
     ///
     /// # Authorization
@@ -2148,141 +2647,28 @@ impl OnboardingBridge {
         Ok(read_source_daily_limit(&env, &source, &asset))
     }
 
-    /// Returns the current UTC-day cumulative volume for a `(source, asset)` pair.
-    pub fn query_source_daily_usage(
-        env: Env,
-        source: Address,
-        asset: Address,
-    ) -> Result<i128, BridgeError> {
-        check_initialized(&env)?;
-        Ok(read_source_daily_usage(&env, &source, &asset))
-    }
-
-    /// Sets a contract-wide daily outflow cap for `asset`.
+    /// Returns the cumulative gross amount `source` has deposited in `asset`
+    /// across every funding path (`fund_c_address`, `batch_fund_c_address`,
+    /// `fund_c_address_with_referral`, `fund_c_address_timelocked`,
+    /// `reveal_fund`, and the meta-transaction funding path).
     ///
-    /// Every funding path — including the relayed cross-chain payout path —
-    /// counts its gross amount against this cap. It therefore bounds the total
-    /// flow through the bridge even when sources are fresh sybil addresses with
-    /// no explicit per-source limit. Set `limit_amount` to `0` to disable.
+    /// Returns `0` if `source` has never funded with `asset`.
     ///
     /// # Arguments
     ///
-    /// * `asset` (`Address`) — The asset whose daily outflow is being capped.
-    /// * `limit_amount` (`i128`) — Maximum gross tokens per UTC day; `0` disables.
-    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
-    ///
-    /// # Authorization
-    ///
-    /// Requires the current admin's `require_auth()`.
+    /// * `source` (`Address`) — The depositing address to query.
+    /// * `asset` (`Address`) — The asset to query.
     ///
     /// # Errors
     ///
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
-    /// * [`BridgeError::InvalidAmount`] — `limit_amount` is negative.
-    /// * [`BridgeError::AssetNotWhitelisted`] — `asset` was not added with `add_asset`.
-    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
-    ///
-    /// # Events
-    ///
-    /// * `("AssetDailyLimitChanged", old, new)` — data: `(admin, asset)`
-    pub fn set_asset_daily_limit(
-        env: Env,
-        asset: Address,
-        limit_amount: i128,
-        nonce: Option<u64>,
-    ) -> Result<(), BridgeError> {
-        let _guard = ReentrancyGuard::enter(&env)?;
+    pub fn query_user_deposit(env: Env, source: Address, asset: Address) -> Result<i128, BridgeError> {
         check_initialized(&env)?;
-        if limit_amount < 0 {
-            return Err(BridgeError::InvalidAmount);
-        }
-        check_asset_whitelisted(&env, &asset)?;
-
-        let admin = read_admin(&env);
-        admin.require_auth();
-        consume_nonce(&env, &admin, nonce)?;
-
-        let old_limit = read_asset_daily_limit(&env, &asset);
-        save_asset_daily_limit(&env, &asset, limit_amount);
-        extend_instance_ttl(&env);
-        env.events().publish(
-            ("AssetDailyLimitChanged", old_limit, limit_amount),
-            (admin, asset),
-        );
-        Ok(())
-    }
-
-    /// Returns the contract-wide daily outflow cap for `asset` (`0` = unlimited).
-    pub fn query_asset_daily_limit(env: Env, asset: Address) -> Result<i128, BridgeError> {
-        check_initialized(&env)?;
-        Ok(read_asset_daily_limit(&env, &asset))
-    }
-
-    /// Returns the current UTC-day cumulative contract-wide outflow for `asset`.
-    pub fn query_asset_daily_usage(env: Env, asset: Address) -> Result<i128, BridgeError> {
-        check_initialized(&env)?;
-        Ok(read_asset_daily_usage(&env, &asset))
-    }
-
-    /// Sets a fallback daily limit per source for `asset`, used only when the
-    /// source has no explicit [`Self::set_source_daily_limit`] entry.
-    ///
-    /// An explicit `(source, asset)` entry always wins, including an explicit
-    /// value of `0`, which keeps the documented "disable this source" meaning.
-    /// Set `limit_amount` to `0` to leave sources without an explicit entry
-    /// unrestricted by this fallback.
-    ///
-    /// # Arguments
-    ///
-    /// * `asset` (`Address`) — The asset the fallback applies to.
-    /// * `limit_amount` (`i128`) — Maximum gross tokens per source per UTC day.
-    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
-    ///
-    /// # Authorization
-    ///
-    /// Requires the current admin's `require_auth()`.
-    ///
-    /// # Errors
-    ///
-    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
-    /// * [`BridgeError::InvalidAmount`] — `limit_amount` is negative.
-    /// * [`BridgeError::AssetNotWhitelisted`] — `asset` was not added with `add_asset`.
-    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
-    ///
-    /// # Events
-    ///
-    /// * `("DefaultSourceDailyLimitChanged", old, new)` — data: `(admin, asset)`
-    pub fn set_default_source_daily_limit(
-        env: Env,
-        asset: Address,
-        limit_amount: i128,
-        nonce: Option<u64>,
-    ) -> Result<(), BridgeError> {
-        let _guard = ReentrancyGuard::enter(&env)?;
-        check_initialized(&env)?;
-        if limit_amount < 0 {
-            return Err(BridgeError::InvalidAmount);
-        }
-        check_asset_whitelisted(&env, &asset)?;
-
-        let admin = read_admin(&env);
-        admin.require_auth();
-        consume_nonce(&env, &admin, nonce)?;
-
-        let old_limit = read_default_source_daily_limit(&env, &asset);
-        save_default_source_daily_limit(&env, &asset, limit_amount);
-        extend_instance_ttl(&env);
-        env.events().publish(
-            ("DefaultSourceDailyLimitChanged", old_limit, limit_amount),
-            (admin, asset),
-        );
-        Ok(())
-    }
-
-    /// Returns the fallback per-source daily limit for `asset` (`0` = none).
-    pub fn query_default_source_daily_limit(env: Env, asset: Address) -> Result<i128, BridgeError> {
-        check_initialized(&env)?;
-        Ok(read_default_source_daily_limit(&env, &asset))
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::UserDeposit(source, asset))
+            .unwrap_or(0))
     }
 
     /// Sets a per-asset maximum fee cap in basis points.
@@ -2299,14 +2685,18 @@ impl OnboardingBridge {
     ///
     /// # Authorization
     ///
-    /// No authorization is required because this operation only pays rent and
-    /// does not change contract state.
+    /// Requires the current admin's `require_auth()`.
     ///
     /// # Errors
     ///
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::FeeTooHigh`] — `max_fee_bps` exceeds 1 000.
     /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    ///
+    /// # Events
+    ///
+    /// * `("AssetFeeCapChanged", old_fee_cap, max_fee_bps)` — data:
+    ///   `(admin, asset)`
     ///
     /// # Examples
     ///
@@ -2366,7 +2756,9 @@ impl OnboardingBridge {
     ///
     /// # Authorization
     ///
-    /// Requires the current admin's `require_auth()`.
+    /// Requires the current admin's `require_auth()` **and** the new fee
+    /// collector's `require_auth()` in the same call (atomic two-party
+    /// handoff), so the incoming collector proves it controls its key.
     ///
     /// # Errors
     ///
@@ -2376,7 +2768,8 @@ impl OnboardingBridge {
     ///
     /// # Events
     ///
-    /// * `("FeeCollectorChanged", old_collector, new_fee_collector)` — data: `(admin,)`
+    /// * `("FeeCollectorTransferred", old_collector, new_fee_collector)` — data: `()`
+    ///   (same event as the two-step `accept_fee_collector` path)
     ///
     /// # Examples
     ///
@@ -2394,6 +2787,9 @@ impl OnboardingBridge {
         check_not_paused(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        // Atomic two-party handoff: the incoming collector must prove it
+        // controls its key in the same call, so a typo cannot strand the role.
+        new_fee_collector.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
         let old_collector = read_fee_collector(&env);
@@ -2401,9 +2797,16 @@ impl OnboardingBridge {
         let mut config = read_bridge_config(&env);
         config.fee_collector = new_fee_collector.clone();
         save_bridge_config(&env, &config);
+        // Issue #1093: drop any stale pending handoff so it cannot override
+        // the collector set here.
+        if read_pending_fee_collector(&env).is_some() {
+            remove_pending_fee_collector(&env);
+            env.events()
+                .publish(("FeeCollectorTransferCancelled",), (admin.clone(),));
+        }
         env.events().publish(
-            ("FeeCollectorChanged", old_collector, new_fee_collector),
-            (admin,),
+            ("FeeCollectorTransferred", old_collector, new_fee_collector),
+            (),
         );
         Ok(())
     }
@@ -2426,6 +2829,7 @@ impl OnboardingBridge {
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
         save_pending_fee_collector(&env, &new_collector);
+        save_pending_fee_collector_proposer(&env, &admin);
         env.events()
             .publish(("FeeCollectorTransferProposed", admin, new_collector), ());
         Ok(())
@@ -2437,36 +2841,67 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         check_not_deactivated(&env)?;
         let pending = read_pending_fee_collector(&env).ok_or(BridgeError::Unauthorized)?;
-        pending.require_auth();
+        if env.ledger().sequence() >= pending.expires_after_ledger {
+            return Err(BridgeError::PendingTransferExpired);
+        }
+        pending.address.require_auth();
+        // Issue #1093: a proposal made by a previous admin must not be honoured.
+        if read_pending_fee_collector_proposer(&env) != Some(read_admin(&env)) {
+            remove_pending_fee_collector(&env);
+            return Err(BridgeError::Unauthorized);
+        }
         extend_instance_ttl(&env);
         let old_collector = read_fee_collector(&env);
-        save_fee_collector(&env, &pending);
-        let mut config = read_bridge_config(&env);
-        config.fee_collector = pending.clone();
-        save_bridge_config(&env, &config);
+        save_fee_collector(&env, &pending.address);
         remove_pending_fee_collector(&env);
-        env.events()
-            .publish(("FeeCollectorTransferred", old_collector, pending), ());
+        env.events().publish(
+            ("FeeCollectorTransferred", old_collector, pending.address),
+            (),
+        );
         Ok(())
     }
 
-    pub fn query_pending_fee_collector(env: Env) -> Option<Address> {
+    /// Returns the pending fee-collector proposal, including its expiry ledger.
+    pub fn query_pending_fee_collector(env: Env) -> Option<PendingTransfer> {
         read_pending_fee_collector(&env)
     }
 
+    /// Changes the admin in a single call.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()` **and** the new admin's
+    /// `require_auth()` in the same call (atomic two-party handoff), so the
+    /// incoming admin proves it controls its key.
+    ///
+    /// # Events
+    ///
+    /// * `("AdminTransferred", old_admin, new_admin)` — data: `()`
+    ///   (same event as the two-step `accept_admin` path)
     pub fn set_admin(env: Env, new_admin: Address, nonce: Option<u64>) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
         check_not_paused(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        // Atomic two-party handoff: the incoming admin must prove it controls
+        // its key in the same call, so a typo cannot strand the role.
+        new_admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
         save_admin(&env, &new_admin);
         let mut config = read_bridge_config(&env);
         config.admin = new_admin.clone();
         save_bridge_config(&env, &config);
-        env.events().publish(("AdminChanged", admin, new_admin), ());
+        // Issue #1093: drop any stale pending handoff so it cannot override
+        // the admin set here.
+        if read_pending_admin(&env).is_some() {
+            remove_pending_admin(&env);
+            env.events()
+                .publish(("AdminTransferCancelled",), (admin.clone(),));
+        }
+        env.events()
+            .publish(("AdminTransferred", admin, new_admin), ());
         Ok(())
     }
 
@@ -2487,6 +2922,7 @@ impl OnboardingBridge {
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
         save_pending_admin(&env, &new_admin);
+        save_pending_admin_proposer(&env, &admin);
         env.events()
             .publish(("AdminProposed", admin, new_admin), ());
         Ok(())
@@ -2498,21 +2934,38 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         check_not_deactivated(&env)?;
         let pending = read_pending_admin(&env).ok_or(BridgeError::Unauthorized)?;
-        pending.require_auth();
+        if env.ledger().sequence() >= pending.expires_after_ledger {
+            return Err(BridgeError::PendingTransferExpired);
+        }
+        pending.address.require_auth();
+        // Issue #1093: a proposal made by a previous admin must not be honoured.
+        if read_pending_admin_proposer(&env) != Some(read_admin(&env)) {
+            remove_pending_admin(&env);
+            return Err(BridgeError::Unauthorized);
+        }
         extend_instance_ttl(&env);
         let old_admin = read_admin(&env);
-        save_admin(&env, &pending);
-        let mut config = read_bridge_config(&env);
-        config.admin = pending.clone();
-        save_bridge_config(&env, &config);
+        save_admin(&env, &pending.address);
         remove_pending_admin(&env);
         env.events()
-            .publish(("AdminTransferred", old_admin, pending), ());
+            .publish(("AdminTransferred", old_admin, pending.address), ());
         Ok(())
     }
 
-    pub fn query_pending_admin(env: Env) -> Option<Address> {
+    /// Returns the pending admin proposal, including its expiry ledger.
+    pub fn query_pending_admin(env: Env) -> Option<PendingTransfer> {
         read_pending_admin(&env)
+    }
+
+    /// Returns `true` once the contract has been emergency-migrated and is
+    /// therefore deactivated.
+    pub fn query_is_deactivated(env: Env) -> bool {
+        is_deactivated(&env)
+    }
+
+    /// Returns the address the contract was emergency-migrated to, if any.
+    pub fn query_migrated_to(env: Env) -> Option<Address> {
+        read_migrated_to(&env)
     }
 
     /// Cancels a pending admin handoff.
@@ -2552,6 +3005,7 @@ impl OnboardingBridge {
         nonce: Option<u64>,
     ) -> Result<(), BridgeError> {
         check_initialized(&env)?;
+        check_not_deactivated(&env)?;
         if amount < 0 {
             return Err(BridgeError::InvalidAmount);
         }
@@ -2604,6 +3058,10 @@ impl OnboardingBridge {
     /// * [`BridgeError::InsufficientReclaimable`] — `amount` exceeds the
     ///   accrued fee balance for `asset`.
     /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    /// * [`BridgeError::WithdrawExceedsLimit`] — `amount` exceeds the per-call
+    ///   cap set by `set_max_withdraw_per_tx`, or the sum of withdrawals for
+    ///   `asset` inside the rolling 24 h window would exceed the cap set by
+    ///   `set_max_withdraw_per_window`. A cap of `0` disables that check.
     ///
     /// # Events
     ///
@@ -2649,11 +3107,28 @@ impl OnboardingBridge {
             return Err(BridgeError::InsufficientReclaimable);
         }
 
+        // Rolling-window cap: a compromised fee collector can otherwise drain
+        // the accrued balance in a burst of individually-legal withdrawals.
+        let max_withdraw_per_window = read_max_withdraw_per_window(&env);
+        let (window_start, window_used) = read_withdraw_window_usage(&env, &asset);
+        if max_withdraw_per_window != 0 {
+            let window_total = safe_math::safe_add(window_used, amount)?;
+            if window_total > max_withdraw_per_window {
+                return Err(BridgeError::WithdrawExceedsLimit);
+            }
+        }
+
         // Transfer the tokens to the fee collector, then decrement the accrued
         // fee counter so it always tracks the fee collector's entitlement.
         let token_client = token::Client::new(&env, &asset);
         token_client.transfer(&env.current_contract_address(), &fee_collector, &amount);
         decrement_accrued_fees(&env, &asset, amount)?;
+        save_withdraw_window_usage(
+            &env,
+            &asset,
+            window_start,
+            safe_math::safe_add(window_used, amount)?,
+        );
 
         env.events()
             .publish(("FeesWithdrawn", fee_collector.clone()), (amount, asset));
@@ -2687,6 +3162,51 @@ impl OnboardingBridge {
         Ok(read_max_withdraw_per_tx(&env))
     }
 
+    /// Sets the maximum total fee withdrawal per asset over a rolling 24 h window.
+    ///
+    /// Unlike `set_max_withdraw_per_tx`, which only caps a single call, this
+    /// bounds the sum of all `withdraw_fees` calls for one asset inside a
+    /// rolling 24 h window, so a compromised fee
+    /// collector cannot drain accrued fees in a burst of small withdrawals.
+    /// `0` disables the window cap.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::InvalidAmount`] — `amount` < 0.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    ///
+    /// # Events
+    ///
+    /// * `("MaxWithdrawPerWindowChanged", old_amount, amount)` — data: `(admin,)`
+    pub fn set_max_withdraw_per_window(
+        env: Env,
+        amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if amount < 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+        let old_amount = read_max_withdraw_per_window(&env);
+        save_max_withdraw_per_window(&env, amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("MaxWithdrawPerWindowChanged", old_amount, amount),
+            (admin,),
+        );
+        Ok(())
+    }
+
+    /// Returns the rolling-window withdrawal cap, or `0` when disabled.
+    pub fn query_max_withdraw_per_window(env: Env) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_max_withdraw_per_window(&env))
+    }
+
     pub fn query_fee_bps(env: Env) -> Result<u32, BridgeError> {
         check_initialized(&env)?;
         Ok(read_fee_bps(&env))
@@ -2716,7 +3236,7 @@ impl OnboardingBridge {
     ///
     /// # Events
     ///
-    /// * `("ReferralRateChanged", bps)` — no additional data.
+    /// * `("ReferralRateChanged", old_bps, new_bps)` — data: `(admin,)`
     pub fn set_referral_rate(env: Env, bps: u32, nonce: Option<u64>) -> Result<(), BridgeError> {
         check_initialized(&env)?;
         let admin = read_admin(&env);
@@ -2726,8 +3246,10 @@ impl OnboardingBridge {
             return Err(BridgeError::FeeTooHigh);
         }
         extend_instance_ttl(&env);
+        let old_bps = read_referral_rate(&env);
         save_referral_rate(&env, bps);
-        env.events().publish(("ReferralRateChanged", bps), ());
+        env.events()
+            .publish(("ReferralRateChanged", old_bps, bps), (admin,));
         Ok(())
     }
 
@@ -2831,6 +3353,7 @@ impl OnboardingBridge {
         }
 
         check_access(&env, &target)?;
+        check_party_access(&env, &source)?;
         if let Some(referrer_addr) = referrer.clone() {
             check_access(&env, &referrer_addr)?;
         }
@@ -2879,7 +3402,9 @@ impl OnboardingBridge {
 
         extend_instance_ttl(&env);
 
-        mint_loyalty_tokens(&env, &source);
+        if source != target {
+            mint_loyalty_tokens(&env, &source, net_amount);
+        }
 
         env.events()
             .publish(("CAddressFunded", asset, source, target), (amount, fee));
@@ -3021,8 +3546,9 @@ impl OnboardingBridge {
     ///
     /// # Returns
     ///
-    /// `(fee, net)` where `fee = floor(gross × fee_bps / 10_000)` and
-    /// `net = gross − fee`.
+    /// `(fee, net)` where `fee = ceil(gross × fee_bps / 10_000)` and
+    /// `net = gross − fee`. The fee is rounded up so that any positive amount
+    /// with a non-zero fee rate pays at least 1 unit.
     ///
     /// # Examples
     ///
@@ -3068,7 +3594,7 @@ impl OnboardingBridge {
     ///
     /// `(effective_fee_bps, fee, net)` where:
     /// - `effective_fee_bps` is the resolved basis-point rate after cap + tier.
-    /// - `fee = floor(amount × effective_fee_bps / 10_000)`.
+    /// - `fee = ceil(amount × effective_fee_bps / 10_000)`.
     /// - `net = amount − fee`.
     ///
     /// # Errors
@@ -3165,6 +3691,7 @@ impl OnboardingBridge {
     /// so that an upgrade can fix whatever condition required the pause.
     pub fn pause(env: Env, nonce: Option<u64>) -> Result<(), BridgeError> {
         check_initialized(&env)?;
+        check_not_deactivated(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
@@ -3196,6 +3723,7 @@ impl OnboardingBridge {
     /// * `("ContractUnpaused",)` — data: `(admin,)`
     pub fn unpause(env: Env, nonce: Option<u64>) -> Result<(), BridgeError> {
         check_initialized(&env)?;
+        check_not_deactivated(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
@@ -3238,12 +3766,19 @@ impl OnboardingBridge {
     ///
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    /// * [`BridgeError::UpgradeAlreadyScheduled`] — A pending upgrade already
+    ///   exists; call `cancel_upgrade` first.
     ///
     /// # Events
     ///
+    /// * `("UpgradeCancelled",)` — data: `(cancelled_wasm_hash, admin)`, only
+    ///   if a scheduled upgrade was pending and has been cleared.
     /// * `("ContractUpgraded",)` — data: `(old_hash, new_wasm_hash, admin)`
     ///
     /// # Security Considerations
+    ///
+    /// Any pending scheduled upgrade is cleared, so a later `execute_upgrade`
+    /// cannot roll the code back to the previously scheduled hash.
     ///
     /// After this call the contract executes new code in the same transaction.
     /// The `old_hash` in the event lets off-chain monitors detect unexpected
@@ -3259,6 +3794,14 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
+
+        // Clear any scheduled upgrade so a later `execute_upgrade` cannot roll
+        // the code back to a previously scheduled hash.
+        if let Some(pending) = read_pending_upgrade(&env) {
+            clear_pending_upgrade(&env);
+            env.events()
+                .publish(("UpgradeCancelled",), (pending.new_wasm_hash, admin.clone()));
+        }
 
         let old_hash = read_current_wasm_hash(&env);
         save_current_wasm_hash(&env, &new_wasm_hash);
@@ -3334,6 +3877,10 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
+
+        if read_pending_upgrade(&env).is_some() {
+            return Err(BridgeError::UpgradeAlreadyScheduled);
+        }
 
         let executable_after_ledger = env
             .ledger()
@@ -3477,8 +4024,23 @@ impl OnboardingBridge {
     ///
     /// * `new_contract` (`Address`) — The address of the new contract.
     /// * `migrate_data` (`bool`) — If true, emits a complete snapshot of the
-    ///   supported configuration and accounting state as events.
+    ///   supported configuration and accounting state as events. The
+    ///   `("EmergencyMigrate", "assets")` event includes every asset that ever
+    ///   had counters or a cross-chain reserve, including assets that have
+    ///   since been removed from the whitelist, each flagged with its current
+    ///   whitelist status.
     /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Events
+    ///
+    /// When `migrate_data` is true, publishes `("EmergencyMigrate", "config")`,
+    /// `("EmergencyMigrate", "collector")`, `("EmergencyMigrate", "assets")`,
+    /// `("EmergencyMigrate", "fees")`, `("EmergencyMigrate", "relayers")`,
+    /// `("EmergencyMigrate", "limits")` (minimum amount, max withdraw per tx,
+    /// max instance TTL, max persistent TTL), `("EmergencyMigrate", "roles")`
+    /// (admin, pending admin, pending fee collector, current wasm hash) and
+    /// `("EmergencyMigrate", "counters")` (TimelockId, CommitmentId).
+    /// Always publishes `("EmergencyMigrated", admin)`.
     ///
     /// # Authorization
     ///
@@ -3508,8 +4070,18 @@ impl OnboardingBridge {
                 ("EmergencyMigrate", "collector"),
                 (read_fee_collector(&env),),
             );
-            let asset_whitelist = read_whitelist(&env);
-            let pool_whitelist = read_pool_whitelist(&env);
+            let mut asset_whitelist: Map<Address, bool> = Map::new(&env);
+            for i in 0..asset_whitelist_len(&env) {
+                if let Some(a) = asset_whitelist_index(&env, i) {
+                    asset_whitelist.set(a, true);
+                }
+            }
+            let mut pool_whitelist: Map<Address, bool> = Map::new(&env);
+            for i in 0..pool_whitelist_len(&env) {
+                if let Some(a) = pool_whitelist_index(&env, i) {
+                    pool_whitelist.set(a, true);
+                }
+            }
             let mut assets = Vec::new(&env);
             for (asset, enabled) in asset_whitelist.iter() {
                 if enabled {
@@ -3518,10 +4090,31 @@ impl OnboardingBridge {
                         counters: read_asset_counters(&env, &asset),
                         fee_cap_bps: read_asset_fee_cap(&env, &asset),
                         crosschain_reserve: read_crosschain_reserve(&env, &asset),
-                        asset_daily_limit: read_asset_daily_limit(&env, &asset),
-                        default_source_daily_limit: read_default_source_daily_limit(&env, &asset),
+                        whitelisted: true,
                     });
                 }
+            }
+            // Issue #1099: assets removed from the whitelist may still hold
+            // fees, timelocks or a cross-chain reserve, so export them too.
+            for asset in read_known_assets(&env).iter() {
+                if asset_whitelist.get(asset.clone()).unwrap_or(false) {
+                    continue;
+                }
+                let counters = read_asset_counters(&env, &asset);
+                let crosschain_reserve = read_crosschain_reserve(&env, &asset);
+                if counters.accrued_fees == 0
+                    && counters.locked_timelock == 0
+                    && crosschain_reserve == 0
+                {
+                    continue;
+                }
+                assets.push_back(MigrationAssetState {
+                    asset: asset.clone(),
+                    counters,
+                    fee_cap_bps: read_asset_fee_cap(&env, &asset),
+                    crosschain_reserve,
+                    whitelisted: false,
+                });
             }
             env.events().publish(
                 ("EmergencyMigrate", "assets"),
@@ -3540,9 +4133,45 @@ impl OnboardingBridge {
                 ("EmergencyMigrate", "relayers"),
                 (read_relayer_set(&env), relayer_threshold(&env)),
             );
+            env.events().publish(
+                ("EmergencyMigrate", "limits"),
+                (
+                    read_minimum_amount(&env),
+                    read_max_withdraw_per_tx(&env),
+                    read_max_instance_ttl(&env),
+                    read_max_persistent_ttl(&env),
+                ),
+            );
+            env.events().publish(
+                ("EmergencyMigrate", "roles"),
+                (
+                    admin.clone(),
+                    read_pending_admin(&env),
+                    read_pending_fee_collector(&env),
+                    read_current_wasm_hash(&env),
+                ),
+            );
+            let timelock_id: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::TimelockId)
+                .unwrap_or(0u64);
+            let commitment_id: u64 = env
+                .storage()
+                .instance()
+                .get(&DataKey::CommitmentId)
+                .unwrap_or(0u64);
+            env.events().publish(
+                ("EmergencyMigrate", "counters"),
+                (timelock_id, commitment_id),
+            );
         }
 
         env.storage().instance().set(&DataKey::Deactivated, &true);
+        env.storage()
+            .instance()
+            .set(&DataKey::MigratedTo, &new_contract);
+        extend_instance_ttl(&env);
         env.events()
             .publish(("EmergencyMigrated", admin), (new_contract,));
 
@@ -3817,15 +4446,7 @@ impl OnboardingBridge {
         extend_instance_ttl(&env);
 
         let token_client = token::Client::new(&env, &asset);
-        let contract_balance = token_client.balance(&env.current_contract_address());
-        let counters = read_asset_counters(&env, &asset);
-        let reclaimable = safe_math::safe_sub(
-            safe_math::safe_sub(
-                safe_math::safe_sub(contract_balance, counters.accrued_fees)?,
-                counters.locked_timelock,
-            )?,
-            read_crosschain_reserve(&env, &asset),
-        )?;
+        let reclaimable = reserved_balance(&env, &asset)?;
 
         if reclaimable < amount {
             return Err(BridgeError::InsufficientReclaimable);
@@ -3867,10 +4488,7 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
-        let mut whitelist = read_whitelist(&env);
-        let was_whitelisted = whitelist.get(asset.clone()).unwrap_or(false);
-        whitelist.set(asset.clone(), true);
-        save_whitelist(&env, &whitelist);
+        let was_whitelisted = set_asset_whitelisted(&env, &asset, true);
         env.events()
             .publish(("AssetAdded",), (admin, asset, was_whitelisted));
         Ok(())
@@ -3902,10 +4520,7 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
-        let mut whitelist = read_whitelist(&env);
-        let was_present = whitelist.get(asset.clone()).unwrap_or(false);
-        whitelist.remove(asset.clone());
-        save_whitelist(&env, &whitelist);
+        let was_present = set_asset_whitelisted(&env, &asset, false);
         env.events().publish(("AssetRemoved",), (admin, asset, was_present));
         Ok(())
     }
@@ -3917,7 +4532,7 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     pub fn query_is_asset_whitelisted(env: Env, asset: Address) -> Result<bool, BridgeError> {
         check_initialized(&env)?;
-        Ok(read_whitelist(&env).get(asset).unwrap_or(false))
+        Ok(is_asset_whitelisted(&env, &asset))
     }
 
     /// Returns a page of currently whitelisted asset addresses.
@@ -3946,15 +4561,13 @@ impl OnboardingBridge {
             limit
         };
         let mut out: Vec<Address> = Vec::new(&env);
-        let mut idx: u32 = 0;
-        for (asset, allowed) in read_whitelist(&env).iter() {
-            if !allowed {
-                continue;
-            }
-            if idx >= offset && out.len() < limit {
+        let len = asset_whitelist_len(&env);
+        let mut i = offset;
+        while i < len && out.len() < limit {
+            if let Some(asset) = asset_whitelist_index(&env, i) {
                 out.push_back(asset);
             }
-            idx += 1;
+            i += 1;
         }
         Ok(out)
     }
@@ -3989,10 +4602,7 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
-        let mut whitelist = read_pool_whitelist(&env);
-        let was_present = whitelist.get(pool.clone()).unwrap_or(false);
-        whitelist.set(pool.clone(), true);
-        save_pool_whitelist(&env, &whitelist);
+        let was_present = set_pool_whitelisted(&env, &pool, true);
         env.events().publish(("SwapPoolAdded",), (admin, pool, was_present));
         Ok(())
     }
@@ -4026,10 +4636,7 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
-        let mut whitelist = read_pool_whitelist(&env);
-        let was_present = whitelist.get(pool.clone()).unwrap_or(false);
-        whitelist.remove(pool.clone());
-        save_pool_whitelist(&env, &whitelist);
+        let was_present = set_pool_whitelisted(&env, &pool, false);
         env.events().publish(("SwapPoolRemoved",), (admin, pool, was_present));
         Ok(())
     }
@@ -4041,15 +4648,21 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     pub fn query_is_pool_whitelisted(env: Env, pool: Address) -> Result<bool, BridgeError> {
         check_initialized(&env)?;
-        Ok(read_pool_whitelist(&env).get(pool).unwrap_or(false))
+        Ok(is_pool_whitelisted(&env, &pool))
     }
 
     // -----------------------------------------------------------------------
     // Loyalty token
     // -----------------------------------------------------------------------
 
-    /// Configures the loyalty token and the fixed reward minted to the source
-    /// on every successful `fund_c_address` call.
+    /// Configures the loyalty token and the proportional reward paid to the
+    /// source on every successful funding call.
+    ///
+    /// The reward is `bridged_amount * reward_bps / 10_000`, where
+    /// `bridged_amount` is the net amount actually delivered to the target
+    /// (issue #1080). Self-funding (`source == target`) never earns a reward,
+    /// and calls whose bridged amount is below `min_qualifying_amount` earn
+    /// nothing, so 1-stroop funding loops cannot farm the reserve.
     ///
     /// The contract must already hold a balance of `token` equal to or greater
     /// than the rewards it intends to distribute. There is no automatic minting;
@@ -4058,9 +4671,10 @@ impl OnboardingBridge {
     /// # Arguments
     ///
     /// * `token` (`Address`) — The loyalty token contract address.
-    /// * `amount_per_fund` (`i128`) — Fixed amount transferred to `source` on
-    ///   each `fund_c_address` call. Use `0` to effectively disable rewards.
-    ///   Must be ≥ 0.
+    /// * `reward_bps` (`u32`) — Reward rate in basis points of the bridged
+    ///   amount. Use `0` to effectively disable rewards. Must be ≤ 10_000.
+    /// * `min_qualifying_amount` (`i128`) — Minimum bridged amount required to
+    ///   earn a reward. Use `0` for no minimum. Must be ≥ 0.
     ///
     /// # Authorization
     ///
@@ -4069,46 +4683,63 @@ impl OnboardingBridge {
     /// # Errors
     ///
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
-    /// * [`BridgeError::InvalidAmount`] — `amount_per_fund` < 0.
+    /// * [`BridgeError::InvalidAmount`] — `min_qualifying_amount` < 0.
+    /// * [`BridgeError::InvalidFeeBps`] — `reward_bps` > 10_000.
     ///
     /// # Events
     ///
-    /// * `("LoyaltyTokenSet", admin)` — data: `(token, amount_per_fund)`
+    /// * `("LoyaltyTokenSet", old_token, new_token)` — data:
+    ///   `(admin, old_reward_bps, new_reward_bps, min_qualifying_amount)`.
+    ///   `old_token` is `None` when no loyalty token was configured before
+    ///   this call.
     pub fn set_loyalty_token(
         env: Env,
         token: Address,
-        amount_per_fund: i128,
+        reward_bps: u32,
+        min_qualifying_amount: i128,
         nonce: Option<u64>,
     ) -> Result<(), BridgeError> {
         check_initialized(&env)?;
-        if amount_per_fund < 0 {
+        if min_qualifying_amount < 0 {
             return Err(BridgeError::InvalidAmount);
+        }
+        if reward_bps > FEE_DENOMINATOR as u32 {
+            return Err(BridgeError::InvalidFeeBps);
         }
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
+        let old_token = read_loyalty_token(&env);
+        let old_reward_bps = read_loyalty_reward_bps(&env);
         save_loyalty_token(&env, &token);
-        save_loyalty_amount_per_fund(&env, &amount_per_fund);
+        save_loyalty_reward_bps(&env, &reward_bps);
+        save_loyalty_min_qualifying_amount(&env, &min_qualifying_amount);
         extend_instance_ttl(&env);
-        env.events()
-            .publish(("LoyaltyTokenSet", admin), (token, amount_per_fund));
+        env.events().publish(
+            ("LoyaltyTokenSet", old_token, token),
+            (admin, old_reward_bps, reward_bps, min_qualifying_amount),
+        );
         Ok(())
     }
 
-    /// Returns the loyalty token address and reward amount per fund.
+    /// Returns the loyalty token address and its reward configuration.
     ///
     /// # Returns
     ///
-    /// `(token_address, amount_per_fund)`.
+    /// `(token_address, reward_bps, min_qualifying_amount)`.
     ///
     /// # Errors
     ///
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::LoyaltyTokenNotSet`] — No loyalty token has been configured.
-    pub fn query_loyalty_token(env: Env) -> Result<(Address, i128), BridgeError> {
+    pub fn query_loyalty_token(env: Env) -> Result<(Address, u32, i128), BridgeError> {
         check_initialized(&env)?;
         let token = read_loyalty_token(&env).ok_or(BridgeError::LoyaltyTokenNotSet)?;
-        Ok((token, read_loyalty_amount_per_fund(&env)))
+        Ok((
+            token,
+            read_loyalty_reward_bps(&env),
+            read_loyalty_min_qualifying_amount(&env),
+        ))
     }
 
     // -----------------------------------------------------------------------
@@ -4149,7 +4780,8 @@ impl OnboardingBridge {
     ///
     /// # Events
     ///
-    /// * `("FeeTiersSet", admin)` — data: `(tiers.len(),)`
+    /// * `("FeeTiersSet", old_tier_count, new_tier_count)` — data:
+    ///   `(admin, tiers)` where `tiers` is the full `Vec<FeeTier>` now in force.
     pub fn set_fee_tiers(
         env: Env,
         tiers: Vec<FeeTier>,
@@ -4158,7 +4790,7 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         check_not_paused(&env)?;
         if tiers.len() > MAX_FEE_TIERS {
-            return Err(BridgeError::BatchTooLarge);
+            return Err(BridgeError::TooManyFeeTiers);
         }
         let mut previous_max: Option<i128> = None;
         for tier in tiers.iter() {
@@ -4176,9 +4808,14 @@ impl OnboardingBridge {
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
+        let old_tier_count = read_fee_tiers(&env).map_or(0, |old| old.len());
+        let new_tier_count = tiers.len();
         save_fee_tiers(&env, &tiers);
         extend_instance_ttl(&env);
-        env.events().publish(("FeeTiersSet", admin), (tiers.len(),));
+        env.events().publish(
+            ("FeeTiersSet", old_tier_count, new_tier_count),
+            (admin, tiers),
+        );
         Ok(())
     }
 
@@ -4246,13 +4883,18 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::InvalidAmount`] — `amount` ≤ 0.
     /// * [`BridgeError::AssetNotWhitelisted`] — `asset` has not been added.
+    /// * [`BridgeError::ContractDeactivated`] — Contract has been deactivated.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` does not match the admin's
+    ///   current nonce.
     pub fn fund_crosschain_reserve(
         env: Env,
         asset: Address,
         amount: i128,
+        nonce: Option<u64>,
     ) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
+        check_not_deactivated(&env)?;
         if amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
@@ -4260,6 +4902,7 @@ impl OnboardingBridge {
 
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
         let token_client = token::Client::new(&env, &asset);
         token_client.transfer(&admin, &env.current_contract_address(), &amount);
         increment_crosschain_reserve(&env, &asset, amount)?;
@@ -4278,10 +4921,13 @@ impl OnboardingBridge {
     /// * [`BridgeError::InvalidAmount`] — `amount` ≤ 0.
     /// * [`BridgeError::InsufficientCrossChainReserve`] — `amount` exceeds the
     ///   reserve balance.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` does not match the admin's
+    ///   current nonce.
     pub fn withdraw_crosschain_reserve(
         env: Env,
         asset: Address,
         amount: i128,
+        nonce: Option<u64>,
     ) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
@@ -4291,6 +4937,7 @@ impl OnboardingBridge {
 
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
         decrement_crosschain_reserve(&env, &asset, amount)?;
         let token_client = token::Client::new(&env, &asset);
         token_client.transfer(&env.current_contract_address(), &admin, &amount);
@@ -4315,13 +4962,22 @@ impl OnboardingBridge {
     ///
     /// ```text
     /// nonce   = sha256(chain_id_be4 || tx_hash)
-    /// payload = chain_id_be4
+    /// payload = b"onboarding_bridge_crosschain_v2"
+    ///        || network_id
+    ///        || sha256(contract_strkey_bytes)
+    ///        || chain_id_be4
     ///        || tx_hash
     ///        || sha256(target_strkey_bytes)
     ///        || sha256(asset_strkey_bytes)
     ///        || amount_be16
     ///        || nonce
     /// ```
+    ///
+    /// The leading domain tag, `network_id` (`env.ledger().network_id()`) and
+    /// the hash of this contract's own strkey bind the attestation to this
+    /// deployment: a signature produced for another bridge contract or another
+    /// Stellar network is rejected with
+    /// [`BridgeError::MetaTxInvalidSignature`].
     ///
     /// ## Parameters
     ///
@@ -4330,7 +4986,8 @@ impl OnboardingBridge {
     /// * `tx_hash` (`BytesN<32>`) — The 32-byte hash of the source-chain transaction.
     /// * `target` (`Address`) — The Soroban C-address to credit.
     /// * `asset` (`Address`) — Whitelisted token contract address.
-    /// * `amount` (`i128`) — Gross amount (fee is deducted before crediting `target`).
+    /// * `amount` (`i128`) — Gross amount (fee is deducted before crediting
+    ///   `target` and accrued to the fee collector).
     /// * `sigs` (`Vec<RelayerSig>`) — At least `threshold` distinct relayer Ed25519
     ///   signatures over the payload hash (see above).
     ///
@@ -4359,9 +5016,7 @@ impl OnboardingBridge {
     ///   or fewer than `threshold` valid signatures.
     /// * [`BridgeError::InvalidAddress`] — A strkey exceeds `MAX_STRKEY_LEN` (64) bytes.
     /// * [`BridgeError::InsufficientCrossChainReserve`] — The reserve cannot
-    ///   cover `net_amount`.
-    /// * [`BridgeError::AssetDailyLimitExceeded`] — The payout would exceed
-    ///   the asset's contract-wide daily cap.
+    ///   cover the gross `amount`.
     ///
     /// # Events
     ///
@@ -4371,8 +5026,11 @@ impl OnboardingBridge {
     ///
     /// The nonce is derived deterministically from `(chain_id, tx_hash)` and
     /// marked used before the token transfer, preventing replay attacks.
-    /// Cross-chain payouts do not accrue fees: they spend pre-funded reserve
-    /// liquidity rather than depositing tokens in this call.
+    /// The reserve is debited by the gross `amount`; the fee portion is
+    /// credited to `accrued_fees` and `total_fees_collected` so it is
+    /// withdrawable only by the fee collector via `withdraw_fees`, never by the
+    /// admin through `withdraw_crosschain_reserve`. The event reports the same
+    /// `fee` that was accrued.
     /// Ed25519 signatures are verified strictly before the nonce is consumed;
     /// invalid signatures return [`BridgeError::MetaTxInvalidSignature`].
     /// The contract verifies that `sigs` contains distinct pubkeys — a relayer
@@ -4403,10 +5061,7 @@ impl OnboardingBridge {
         }
 
         let tx_hash_bytes: soroban_sdk::Bytes = tx_hash.clone().into();
-        let mut nonce_pre = soroban_sdk::Bytes::new(&env);
-        nonce_pre.extend_from_array(&chain_id.to_be_bytes());
-        nonce_pre.append(&tx_hash_bytes);
-        let nonce: BytesN<32> = env.crypto().sha256(&nonce_pre).into();
+        let nonce = derive_crosschain_nonce(&env, chain_id, &tx_hash);
         if is_nonce_used(&env, &nonce) {
             return Err(BridgeError::ReplayedNonce);
         }
@@ -4431,7 +5086,20 @@ impl OnboardingBridge {
         let ast_hash: soroban_sdk::Bytes = env.crypto().sha256(&ast_raw).into();
 
         let nonce_bytes: soroban_sdk::Bytes = nonce.clone().into();
+
+        let contract_str = env.current_contract_address().to_string();
+        let clen = contract_str.len() as usize;
+        if clen > MAX_STRKEY_LEN {
+            return Err(BridgeError::InvalidAddress);
+        }
+        contract_str.copy_into_slice(&mut addr_buf[..clen]);
+        let contract_raw = soroban_sdk::Bytes::from_slice(&env, &addr_buf[..clen]);
+        let contract_hash: soroban_sdk::Bytes = env.crypto().sha256(&contract_raw).into();
+
         let mut payload = soroban_sdk::Bytes::new(&env);
+        payload.extend_from_slice(CROSSCHAIN_DOMAIN_TAG);
+        payload.append(&env.ledger().network_id());
+        payload.append(&contract_hash);
         payload.extend_from_array(&chain_id.to_be_bytes());
         payload.append(&tx_hash_bytes);
         payload.append(&tgt_hash);
@@ -4460,19 +5128,22 @@ impl OnboardingBridge {
             return Err(BridgeError::BelowThreshold);
         }
 
+        // Cross-chain payouts spend pre-funded reserve liquidity, so the fee is
+        // charged against the reserve and accrued to the fee collector rather
+        // than left in the reserve for the admin to withdraw.
         let global_fee_bps = read_fee_bps(&env);
         let effective_fee_bps = get_effective_fee_bps(&env, &asset, global_fee_bps);
         let fee = calculate_fee(amount, effective_fee_bps)?;
         let net_amount = safe_math::safe_sub(amount, fee)?;
-        decrement_crosschain_reserve(&env, &asset, net_amount)?;
+        decrement_crosschain_reserve(&env, &asset, amount)?;
         mark_nonce_used(&env, &nonce);
 
         if net_amount > 0 {
             let token_client = token::Client::new(&env, &asset);
             token_client.transfer(&env.current_contract_address(), &target, &net_amount);
         }
-        update_asset_counters_split(&env, &asset, 0, 0, net_amount)?;
-        mint_loyalty_tokens(&env, &target);
+        update_asset_counters_split(&env, &asset, fee, fee, net_amount)?;
+        mint_loyalty_tokens(&env, &target, net_amount);
         extend_instance_ttl(&env);
 
         env.events().publish(
@@ -4480,6 +5151,35 @@ impl OnboardingBridge {
             (chain_id, tx_hash, amount, fee, asset),
         );
         Ok(())
+    }
+
+    /// Returns whether a cross-chain `(chain_id, tx_hash)` event has already
+    /// been processed by `fund_c_address_crosschain`.
+    ///
+    /// The nonce is derived exactly as in `fund_c_address_crosschain`:
+    /// `sha256(chain_id_be4 || tx_hash)`. Relayers can use this to skip
+    /// re-submitting an event that has already been credited.
+    ///
+    /// # Arguments
+    ///
+    /// * `chain_id` (`u32`) — Numeric source-chain ID.
+    /// * `tx_hash` (`BytesN<32>`) — The 32-byte hash of the source-chain transaction.
+    ///
+    /// # Authorization
+    ///
+    /// None — read-only.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_crosschain_processed(
+        env: Env,
+        chain_id: u32,
+        tx_hash: BytesN<32>,
+    ) -> Result<bool, BridgeError> {
+        check_initialized(&env)?;
+        let nonce = derive_crosschain_nonce(&env, chain_id, &tx_hash);
+        Ok(is_nonce_used(&env, &nonce))
     }
 
     /// Registers an Ed25519 public key as a trusted relayer.
@@ -4501,6 +5201,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::DuplicateNonce`] — `nonce` does not match the stored
     ///   admin nonce.
+    /// * [`BridgeError::InvalidPubkey`] — `pubkey` is not a valid, non-weak
+    ///   Ed25519 public key.
     ///
     /// # Events
     ///
@@ -4516,7 +5218,7 @@ impl OnboardingBridge {
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
-        add_relayer(&env, &pubkey);
+        add_relayer(&env, &pubkey)?;
         env.events().publish(("RelayerAdded",), (admin, pubkey));
         Ok(())
     }
@@ -4539,6 +5241,14 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::BelowThreshold`] — Removing this relayer would remove
     ///   the last relayer or drop the count below the required threshold.
+    ///
+    /// Removing a `pubkey` that is not a registered relayer is a no-op: it
+    /// succeeds and emits no event.
+    ///
+    /// # Events
+    ///
+    /// * `("RelayerRemoved",)` — data: `(admin, pubkey)`, emitted only when
+    ///   `pubkey` was a registered relayer.
     pub fn remove_relayer(
         env: Env,
         pubkey: BytesN<32>,
@@ -4595,7 +5305,8 @@ impl OnboardingBridge {
         let old_threshold = relayer_threshold(&env);
         save_relayer_threshold(&env, threshold);
         extend_instance_ttl(&env);
-        env.events().publish(("RelayerThresholdChanged",), (admin, old_threshold, threshold));
+        env.events()
+            .publish(("RelayerThresholdChanged", old_threshold, threshold), (admin,));
         Ok(())
     }
 
@@ -4642,12 +5353,19 @@ impl OnboardingBridge {
     /// * `amount` (`i128`) — Gross amount to lock. Must be > 0.
     /// * `release_time` (`u64`) — Unix timestamp (seconds) after which the
     ///   tokens may be claimed. Must be strictly in the future.
-    /// * `cliff_time` (`u64`) — Optional cliff timestamp. If > 0 it must be
-    ///   ≤ `release_time`. Currently informational only; not enforced by
-    ///   `claim_timelocked`.
+    /// * `cliff_time` (`u64`) — Unix timestamp (seconds) before which nothing
+    ///   may be claimed. Pass `0` for no cliff (vesting starts at deposit
+    ///   time). If > 0 it must be ≤ `release_time`.
     /// * `nonce` (`Option<u64>`) — Optional sequential nonce for `source`.
     /// * `deadline` (`Option<u64>`) — Optional Unix timestamp (seconds) after
     ///   which the call is rejected. Pass `None` for no expiry.
+    ///
+    /// # Vesting
+    ///
+    /// The gross `amount` vests linearly between `cliff_time` (or the deposit
+    /// timestamp when `cliff_time == 0`) and `release_time`. `claim_timelocked`
+    /// may be called repeatedly to release the vested portion; the fee is
+    /// charged on each released portion.
     ///
     /// # Authorization
     ///
@@ -4668,7 +5386,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::DailyLimitExceeded`] — Transfer would exceed `source`'s
     ///   daily limit for this asset.
     /// * [`BridgeError::InvalidReleaseTime`] — `release_time` ≤ current timestamp,
-    ///   or `cliff_time > release_time`.
+    ///   `release_time` > current timestamp + `MAX_TIMELOCK_DELAY_SECONDS`
+    ///   (~10 years), or `cliff_time > release_time`.
     /// * [`BridgeError::AddressBlocked`] — `target` is on the blocklist.
     /// * [`BridgeError::AddressNotAllowlisted`] — Allowlist mode on and `target`
     ///   is not allowlisted.
@@ -4685,6 +5404,8 @@ impl OnboardingBridge {
     /// The fee rate applied is the rate at **claim time**, not deposit time.
     /// If the global fee rate changes between deposit and claim, the net amount
     /// received by `target` may differ from the amount at deposit time.
+    /// The deposit credits `source`'s bridged volume for `asset`, so the
+    /// volume fee tier in effect at claim time applies to the claim.
     pub fn fund_c_address_timelocked(
         env: Env,
         source: Address,
@@ -4708,7 +5429,10 @@ impl OnboardingBridge {
         if amount <= 0 || amount < read_minimum_amount(&env) {
             return Err(BridgeError::InvalidAmount);
         }
-        if release_time <= env.ledger().timestamp() || (cliff_time > 0 && cliff_time > release_time)
+        let now = env.ledger().timestamp();
+        if release_time <= now
+            || release_time > now.saturating_add(MAX_TIMELOCK_DELAY_SECONDS)
+            || (cliff_time > 0 && cliff_time > release_time)
         {
             return Err(BridgeError::InvalidReleaseTime);
         }
@@ -4734,12 +5458,19 @@ impl OnboardingBridge {
                 amount,
                 release_time,
                 cliff_time,
+                claimed_amount: 0,
                 claimed: false,
+                cancelled: false,
             },
         );
         increment_locked_timelock(&env, &asset, amount)?;
         increment_user_deposit(&env, &source, &asset, amount)?;
-        mint_loyalty_tokens(&env, &source);
+        // Volume is credited at deposit time (when `source` is known and
+        // authorises the call) so the tier applies to the claim.
+        increment_source_bridged_volume(&env, &source, &asset, amount)?;
+        if source != target {
+            mint_loyalty_tokens(&env, &source, amount);
+        }
         extend_instance_ttl(&env);
 
         env.events().publish(
@@ -4780,7 +5511,8 @@ impl OnboardingBridge {
     /// The `claimed` flag is persisted before the token transfer. Because
     /// Soroban execution is single-threaded within a ledger, this effectively
     /// prevents re-entrancy. The fee rate is the **current** global rate at
-    /// claim time, which may differ from the rate at deposit time.
+    /// claim time, which may differ from the rate at deposit time, reduced by
+    /// `entry.source`'s volume fee tier (if any) and capped by the asset fee cap.
     /// Claims remain available after emergency deactivation so existing
     /// timelock deposits are not stranded.
     pub fn claim_timelocked(env: Env, id: u64) -> Result<(), BridgeError> {
@@ -4789,7 +5521,7 @@ impl OnboardingBridge {
         check_recovery_allowed(&env)?;
 
         let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
-        if entry.claimed {
+        if entry.claimed || entry.cancelled {
             return Err(BridgeError::Unauthorized);
         }
         if env.ledger().timestamp() < entry.release_time {
@@ -4801,7 +5533,8 @@ impl OnboardingBridge {
         save_timelock_entry(&env, id, &entry);
 
         let global_fee_bps = read_fee_bps(&env);
-        let effective_fee_bps = get_effective_fee_bps(&env, &entry.asset, global_fee_bps);
+        let tiered_fee_bps = get_tiered_fee_bps(&env, &entry.source, &entry.asset, global_fee_bps);
+        let effective_fee_bps = get_effective_fee_bps(&env, &entry.asset, tiered_fee_bps);
         let fee = calculate_fee(entry.amount, effective_fee_bps)?;
         let net_amount = safe_math::safe_sub(entry.amount, fee)?;
 
@@ -4816,6 +5549,112 @@ impl OnboardingBridge {
         env.events().publish(
             ("TimelockClaimed", entry.target.clone()),
             (id, net_amount, fee, entry.asset.clone()),
+        );
+        Ok(())
+    }
+
+    /// Cancels an unclaimed timelock entry before its `release_time` and
+    /// refunds the gross amount to `source`.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` (`u64`) — The timelock entry ID returned by `fund_c_address_timelocked`.
+    ///
+    /// # Authorization
+    ///
+    /// Requires `source.require_auth()` (the depositor of the entry).
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::ContractPaused`] — Contract is paused and not deactivated.
+    /// * [`BridgeError::TimelockNotFound`] — No entry exists for `id`.
+    /// * [`BridgeError::Unauthorized`] — The entry was already claimed or cancelled.
+    /// * [`BridgeError::TimelockNotMatured`] — `release_time` has already passed;
+    ///   use `reclaim_timelocked` after the grace period instead.
+    ///
+    /// # Events
+    ///
+    /// * `("TimelockCancelled", source)` — data: `(id, amount, asset)`
+    pub fn cancel_timelocked(env: Env, id: u64) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        check_recovery_allowed(&env)?;
+
+        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
+        if entry.claimed || entry.cancelled {
+            return Err(BridgeError::Unauthorized);
+        }
+        if env.ledger().timestamp() >= entry.release_time {
+            return Err(BridgeError::TimelockNotMatured);
+        }
+        entry.source.require_auth();
+
+        entry.cancelled = true;
+        save_timelock_entry(&env, id, &entry);
+
+        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
+        let token_client = token::Client::new(&env, &entry.asset);
+        token_client.transfer(&env.current_contract_address(), &entry.source, &entry.amount);
+        extend_instance_ttl(&env);
+
+        env.events().publish(
+            ("TimelockCancelled", entry.source.clone()),
+            (id, entry.amount, entry.asset.clone()),
+        );
+        Ok(())
+    }
+
+    /// Reclaims an unclaimed timelock entry after `release_time + RECLAIM_GRACE_SECONDS`,
+    /// refunding the gross amount to `source`.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` (`u64`) — The timelock entry ID returned by `fund_c_address_timelocked`.
+    ///
+    /// # Authorization
+    ///
+    /// Requires `source.require_auth()` (the depositor of the entry).
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::ContractPaused`] — Contract is paused and not deactivated.
+    /// * [`BridgeError::TimelockNotFound`] — No entry exists for `id`.
+    /// * [`BridgeError::Unauthorized`] — The entry was already claimed or cancelled.
+    /// * [`BridgeError::TimelockNotMatured`] — The grace period has not elapsed yet.
+    ///
+    /// # Events
+    ///
+    /// * `("TimelockReclaimed", source)` — data: `(id, amount, asset)`
+    pub fn reclaim_timelocked(env: Env, id: u64) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        check_recovery_allowed(&env)?;
+
+        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
+        if entry.claimed || entry.cancelled {
+            return Err(BridgeError::Unauthorized);
+        }
+        let reclaimable_at = entry
+            .release_time
+            .saturating_add(RECLAIM_GRACE_SECONDS);
+        if env.ledger().timestamp() < reclaimable_at {
+            return Err(BridgeError::TimelockNotMatured);
+        }
+        entry.source.require_auth();
+
+        entry.cancelled = true;
+        save_timelock_entry(&env, id, &entry);
+
+        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
+        let token_client = token::Client::new(&env, &entry.asset);
+        token_client.transfer(&env.current_contract_address(), &entry.source, &entry.amount);
+        extend_instance_ttl(&env);
+
+        env.events().publish(
+            ("TimelockReclaimed", entry.source.clone()),
+            (id, entry.amount, entry.asset.clone()),
         );
         Ok(())
     }
@@ -4839,8 +5678,10 @@ impl OnboardingBridge {
 
     /// Extends the instance-storage TTL to ensure contract state does not expire.
     ///
-    /// `ttl` is capped at `MAX_ALLOWED_TTL` (3 110 400 ledgers, ~1 year).
-    /// The threshold used to trigger extension is `ttl / 4`.
+    /// `ttl` is capped at `MAX_ALLOWED_TTL` (3 110 400 ledgers, ~180 days),
+    /// which matches the network's `max_entry_ttl`.
+    /// The instance entry is always extended to the requested TTL, and the
+    /// emitted `actual_ttl` is the resulting TTL read back from storage.
     ///
     /// # Arguments
     ///
@@ -4868,10 +5709,11 @@ impl OnboardingBridge {
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
-        let (max_ttl, threshold) = persistent_ttl_request(ttl, read_max_instance_ttl(&env))?;
-        env.storage().instance().extend_ttl(threshold, max_ttl);
+        let max_ttl = persistent_ttl_request(ttl, read_max_instance_ttl(&env))?;
+        env.storage().instance().extend_ttl(max_ttl, max_ttl);
+        let actual_ttl = env.storage().instance().get_ttl();
         env.events()
-            .publish(("InstanceTtlExtended",), (admin, max_ttl));
+            .publish(("InstanceTtlExtended",), (admin, actual_ttl));
         Ok(())
     }
 
@@ -4911,22 +5753,19 @@ impl OnboardingBridge {
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
-        let (max_ttl, threshold) = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
+        let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
         let key = DataKey::AssetStats(key_asset.clone());
+        let mut actual_ttl = max_ttl;
         if env.storage().persistent().has(&key) {
-            env.storage()
-                .persistent()
-                .extend_ttl(&key, threshold, max_ttl);
+            actual_ttl = extend_persistent_key(&env, &key, max_ttl);
         }
         let reserve_key = DataKey::CrossChainReserve(key_asset.clone());
         if env.storage().persistent().has(&reserve_key) {
-            env.storage()
-                .persistent()
-                .extend_ttl(&reserve_key, threshold, max_ttl);
+            actual_ttl = extend_persistent_key(&env, &reserve_key, max_ttl);
         }
         let fee_cap_key = DataKey::AssetFeeCap(key_asset.clone());
         if env.storage().persistent().has(&fee_cap_key) {
-            env.storage().persistent().extend_ttl(&fee_cap_key, threshold, max_ttl);
+            actual_ttl = extend_persistent_key(&env, &fee_cap_key, max_ttl);
         }
         for key in [
             DataKey::AssetDailyLimit(key_asset.clone()),
@@ -4940,7 +5779,7 @@ impl OnboardingBridge {
             }
         }
         env.events()
-            .publish(("PersistentTtlExtended",), (admin, key_asset, max_ttl));
+            .publish(("PersistentTtlExtended",), (admin, key_asset, actual_ttl));
         Ok(())
     }
 
@@ -4980,12 +5819,10 @@ impl OnboardingBridge {
         if !env.storage().persistent().has(&key) {
             return Err(BridgeError::TimelockNotFound);
         }
-        let (max_ttl, threshold) = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, threshold, max_ttl);
+        let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
+        let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
         env.events()
-            .publish(("TimelockTtlExtended",), (id, max_ttl));
+            .publish(("TimelockTtlExtended",), (id, actual_ttl));
         Ok(())
     }
 
@@ -5016,12 +5853,10 @@ impl OnboardingBridge {
         if !env.storage().persistent().has(&key) {
             return Err(BridgeError::CommitmentNotFound);
         }
-        let (max_ttl, threshold) = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, threshold, max_ttl);
+        let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
+        let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
         env.events()
-            .publish(("CommitmentTtlExtended",), (id, max_ttl));
+            .publish(("CommitmentTtlExtended",), (id, actual_ttl));
         Ok(())
     }
 
@@ -5052,19 +5887,20 @@ impl OnboardingBridge {
         if !env.storage().persistent().has(&key) {
             return Err(BridgeError::NotRelayer);
         }
-        let (max_ttl, threshold) = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
-        env.storage()
-            .persistent()
-            .extend_ttl(&key, threshold, max_ttl);
+        let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
+        let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
         env.events()
-            .publish(("RelayerTtlExtended",), (pubkey, max_ttl));
+            .publish(("RelayerTtlExtended",), (pubkey, actual_ttl));
         Ok(())
     }
 
     /// Extends the persistent-storage TTL for all per-`(source, asset)` and
     /// per-`source` keys used by the core funding paths: `SourceDailyLimit`,
-    /// the current day's `DailyUsage`, `UserDeposit`, `SourceBridgedVolume`,
-    /// the sequential `Nonce`, and the auth-entry `AuthNonce` counter.
+    /// `UserDeposit`, `SourceBridgedVolume`, the sequential `Nonce`, and the
+    /// auth-entry `AuthNonce` counter.
+    ///
+    /// `DailyUsage` is intentionally excluded: it lives in temporary storage
+    /// and expires on its own once the window it tracks has passed.
     ///
     /// Only keys that already exist in storage are extended; missing keys are
     /// silently skipped, mirroring `extend_persistent_ttl`.
@@ -5098,10 +5934,10 @@ impl OnboardingBridge {
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
-        let (max_ttl, threshold) = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
+        let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
+        let mut actual_ttl = max_ttl;
         for key in [
             DataKey::SourceDailyLimit(source.clone(), asset.clone()),
-            DataKey::DailyUsage(source.clone(), asset.clone(), current_day(&env)),
             DataKey::UserDeposit(source.clone(), asset.clone()),
             DataKey::SourceBridgedVolume(source.clone(), asset.clone()),
             DataKey::Nonce(source.clone()),
@@ -5111,14 +5947,12 @@ impl OnboardingBridge {
             DataKey::MetaSigner(source.clone()),
         ] {
             if env.storage().persistent().has(&key) {
-                env.storage()
-                    .persistent()
-                    .extend_ttl(&key, threshold, max_ttl);
+                actual_ttl = extend_persistent_key(&env, &key, max_ttl);
             }
         }
         env.events().publish(
             ("SourcePersistentTtlExtended",),
-            (admin, source, asset, max_ttl),
+            (admin, source, asset, actual_ttl),
         );
         Ok(())
     }
@@ -5127,13 +5961,12 @@ impl OnboardingBridge {
     /// `extend_instance_ttl` helper called on every mutating operation.
     ///
     /// Values above `MAX_ALLOWED_TTL` are silently capped. Values below
-    /// `MIN_ALLOWED_TTL` are rejected outright: `extend_instance_ttl` derives
-    /// its extension threshold as `max_ttl / 4`, so a max of `0` (or any very
-    /// small value) would make the threshold `0` too, effectively disabling
-    /// TTL extension and risking near-term expiry of all instance data.
+    /// `MIN_ALLOWED_TTL` are rejected outright: a max of `0` (or any very
+    /// small value) would make the internal extension threshold `0` too,
+    /// effectively disabling TTL extension and risking near-term expiry of all
+    /// instance data.
     ///
-    /// # Arguments
-    ///
+    /// # Arguments    ///
     /// * `ttl` (`u32`) — New maximum in ledgers. Must be ≥ `MIN_ALLOWED_TTL`.
     ///
     /// # Authorization
@@ -5166,7 +5999,8 @@ impl OnboardingBridge {
             .instance()
             .set(&DataKey::MaxInstanceTtl, &capped);
         extend_instance_ttl(&env);
-        env.events().publish(("MaxInstanceTtlChanged",), (admin, old_ttl, capped));
+        env.events()
+            .publish(("MaxInstanceTtlChanged", old_ttl, capped), (admin,));
         Ok(())
     }
 
@@ -5174,8 +6008,8 @@ impl OnboardingBridge {
     ///
     /// Values above `MAX_ALLOWED_TTL` are silently capped. Values below
     /// `MIN_ALLOWED_TTL` are rejected for the same reason as
-    /// `set_max_instance_ttl`: a near-zero max would collapse the extension
-    /// threshold to zero and disable TTL extension entirely.
+    /// `set_max_instance_ttl`: a near-zero max would collapse the internal
+    /// extension threshold to zero and disable TTL extension entirely.
     ///
     /// # Arguments
     ///
@@ -5250,8 +6084,8 @@ impl OnboardingBridge {
     ///
     /// 1. Requiring the current ledger sequence to be within
     ///    `[valid_after_ledger, valid_before_ledger)`.
-    /// 2. Checking that `(source, nonce)` has not been used before.
-    /// 3. Permanently marking the pair as used in persistent storage.
+    /// 2. Checking that `nonce` equals the source's current auth nonce counter.
+    /// 3. Advancing the counter, which permanently burns the pair.
     /// 4. Emitting `AuthUsed(source, nonce)` for off-chain tracking.
     ///
     /// The nonce is scoped to this contract's own persistent storage, so the
@@ -5260,7 +6094,7 @@ impl OnboardingBridge {
     /// # Arguments
     ///
     /// * `source` (`Address`) — The address whose authorization entry is consumed.
-    /// * `nonce` (`u64`) — The nonce to burn. Must not have been used before.
+    /// * `nonce` (`u64`) — The nonce to burn. Must equal the current counter.
     /// * `valid_after_ledger` (`u32`) — Inclusive lower bound on the current
     ///   ledger sequence number.
     /// * `valid_before_ledger` (`u32`) — Exclusive upper bound on the current
@@ -5276,8 +6110,9 @@ impl OnboardingBridge {
     /// * [`BridgeError::ContractPaused`] — Contract is paused.
     /// * [`BridgeError::AuthNonceExpired`] — Current ledger sequence is outside
     ///   the `[valid_after_ledger, valid_before_ledger)` window.
-    /// * [`BridgeError::AuthNonceAlreadyUsed`] — This `(source, nonce)` pair has
-    ///   already been consumed.
+    /// * [`BridgeError::AuthNonceAlreadyUsed`] — `nonce` is below the current
+    ///   counter, i.e. this `(source, nonce)` pair has already been consumed.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` is above the current counter.
     ///
     /// # Events
     ///
@@ -5307,13 +6142,17 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         check_not_paused(&env)?;
         source.require_auth();
-        consume_auth_nonce(
+        let result = consume_auth_nonce(
             &env,
             &source,
             nonce,
             valid_after_ledger,
             valid_before_ledger,
-        )
+        );
+        if result.is_ok() {
+            extend_instance_ttl(&env);
+        }
+        result
     }
 
     /// Returns the next unused auth nonce for `source`.
@@ -5331,12 +6170,29 @@ impl OnboardingBridge {
 
     /// Returns `true` if a specific auth nonce has already been consumed for `source`.
     ///
+    /// A nonce is considered used when it is below the source's current auth
+    /// nonce counter.
+    ///
     /// # Arguments
     ///
     /// * `source` (`Address`) — The address to query.
     /// * `nonce` (`u64`) — The nonce to check.
     pub fn query_auth_nonce_used(env: Env, source: Address, nonce: u64) -> bool {
         is_auth_nonce_used(&env, &source, nonce)
+    }
+
+    /// Returns `true` if `nonce` has already been consumed by a successful
+    /// `execute_meta_fund` call for `source`.
+    ///
+    /// # Arguments
+    ///
+    /// * `source` (`Address`) — The address the meta-tx was signed for.
+    /// * `nonce` (`u64`) — The meta-tx nonce to check.
+    pub fn query_meta_tx_nonce_used(env: Env, source: Address, nonce: u64) -> bool {
+        env.storage()
+            .persistent()
+            .get(&DataKey::MetaTxNonce(source, nonce))
+            .unwrap_or(false)
     }
 
     /// Returns the accrued (pending, not yet withdrawn) fee balance for `asset`.
@@ -5468,7 +6324,7 @@ impl OnboardingBridge {
     /// * [`BridgeError::ContractPaused`] — Contract is paused.
     /// * [`BridgeError::CommitmentNotFound`] — No entry for `commitment_id`.
     /// * [`BridgeError::CommitmentAlreadyRevealed`] — Already revealed.
-    /// * [`BridgeError::CommitmentExpired`] — Past the reveal deadline.
+    /// * [`BridgeError::CommitmentExpired`] — At or past the reveal deadline.
     /// * [`BridgeError::CommitmentNotMatured`] — Minimum delay not yet elapsed.
     /// * [`BridgeError::Unauthorized`] — `source`, `target`, or `asset` do not
     ///   match the commitment.
@@ -5500,7 +6356,7 @@ impl OnboardingBridge {
             return Err(BridgeError::CommitmentAlreadyRevealed);
         }
 
-        if env.ledger().timestamp() > entry.deadline {
+        if env.ledger().timestamp() >= entry.deadline {
             return Err(BridgeError::CommitmentExpired);
         }
 
@@ -5565,10 +6421,13 @@ impl OnboardingBridge {
         }
 
         update_asset_counters(&env, &asset, fee, net_amount)?;
+        increment_user_deposit(&env, &source, &asset, amount)?;
         increment_source_bridged_volume(&env, &source, &asset, amount)?;
         extend_instance_ttl(&env);
 
-        mint_loyalty_tokens(&env, &source);
+        if source != target {
+            mint_loyalty_tokens(&env, &source, net_amount);
+        }
 
         env.events().publish(
             ("CommitRevealFunded", asset, source, target),
@@ -5582,10 +6441,12 @@ impl OnboardingBridge {
     /// The committed source may cancel at any time, including after the
     /// reveal deadline has passed. This lets abandoned commitments be cleaned
     /// up without waiting for storage TTL expiry.
+    ///
+    /// Deliberately not gated on the pause flag: it only removes the caller's
+    /// own unrevealed record, so it stays available during a pause.
     pub fn cancel_commitment(env: Env, commitment_id: u64) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
-        check_not_paused(&env)?;
 
         let entry = read_commitment(&env, commitment_id).ok_or(BridgeError::CommitmentNotFound)?;
         if entry.revealed {
@@ -5596,6 +6457,7 @@ impl OnboardingBridge {
         env.storage()
             .persistent()
             .remove(&DataKey::Commitment(commitment_id));
+        extend_instance_ttl(&env);
         env.events()
             .publish(("CommitmentCancelled",), (commitment_id, entry.source));
         Ok(())
@@ -5620,10 +6482,9 @@ impl OnboardingBridge {
     /// 1. Pull `source_amount` of `source_asset` from `source` into the contract.
     /// 2. Invoke the single whitelisted pool in `swap_route` using the standard
     ///    two-token `swap(min_amount_out, to)` interface.
-    /// 3. Verify the increase in the bridge's `target_asset` balance is
-    ///    ≥ `min_target_amount`.
-    /// 4. Deduct the fee (in `target_asset`) and transfer the net amount to
-    ///    `target`.
+    /// 3. Deduct the fee (in `target_asset`) from the swap output.
+    /// 4. Verify the post-fee net amount is ≥ `min_target_amount`, then
+    ///    transfer it to `target`.
     ///
     /// # Arguments
     ///
@@ -5632,7 +6493,8 @@ impl OnboardingBridge {
     /// * `source_asset` — Token contract the source holds (e.g. USDC).
     /// * `target_asset` — Token contract the target should receive (e.g. XLM).
     /// * `source_amount` — Gross amount of `source_asset` to pull from source.
-    /// * `min_target_amount` — Slippage guard: revert if the swap yields less.
+    /// * `min_target_amount` — Slippage guard on the amount `target` actually
+    ///   receives: revert if the swap output minus the fee is less.
     /// * `swap_route` — Must contain exactly one DEX pool contract address,
     ///   and that address must be on the swap-pool whitelist (see
     ///   `add_swap_pool`). The pool must implement:
@@ -5647,7 +6509,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::ContractPaused`] — Contract is paused.
     /// * [`BridgeError::InvalidAmount`] — `source_amount` or `min_target_amount` ≤ 0,
-    ///   or `source_amount` is below the configured minimum.
+    ///   `source_amount` is below the configured minimum, or `source_asset`
+    ///   equals `target_asset` (a same-asset swap is rejected).
     /// * [`BridgeError::AddressBlocked`] — `target` is on the blocklist.
     /// * [`BridgeError::AddressNotAllowlisted`] — Allowlist mode is on and `target` is not listed.
     /// * [`BridgeError::AssetNotWhitelisted`] — `source_asset` or `target_asset`
@@ -5657,10 +6520,13 @@ impl OnboardingBridge {
     /// * [`BridgeError::PoolNotWhitelisted`] — The pool in `swap_route` is not
     ///   on the swap-pool whitelist.
     /// * [`BridgeError::DailyLimitExceeded`] — `source_amount` exceeds the
-    ///   source's daily limit for `source_asset`.
-    /// * [`BridgeError::SwapFailed`] — The pool returned zero tokens out or
-    ///   transferred no target tokens.
-    /// * [`BridgeError::SlippageExceeded`] — Swap output < `min_target_amount`.
+    ///   source's daily limit for `source_asset`, or the gross amount received
+    ///   from the swap exceeds the source's daily limit for `target_asset`.
+    /// * [`BridgeError::SwapFailed`] — The pool returned a non-positive
+    ///   `amount_out` or transferred no target tokens.
+    /// * [`BridgeError::SlippageExceeded`] — The pool reported a positive
+    ///   `amount_out` below `min_target_amount`, or the post-fee net amount
+    ///   delivered to the target is below `min_target_amount`.
     ///
     /// # Security Considerations
     ///
@@ -5708,6 +6574,11 @@ impl OnboardingBridge {
         if source_amount < read_minimum_amount(&env) {
             return Err(BridgeError::InvalidAmount);
         }
+        // A swap into the same asset is a no-op that would still charge the
+        // bridge fee and consume a nonce; reject it before `require_auth`.
+        if source_asset == target_asset {
+            return Err(BridgeError::InvalidAmount);
+        }
 
         check_access(&env, &target)?;
         check_asset_whitelisted(&env, &source_asset)?;
@@ -5750,8 +6621,17 @@ impl OnboardingBridge {
         ];
         let amount_out: i128 = env.invoke_contract(&pool, &swap_sym, swap_args);
 
+        // A non-positive `amount_out` means the pool did not perform a swap at
+        // all (e.g. it failed or returned nothing), which is a pool failure
+        // rather than a slippage condition.
         if amount_out <= 0 {
             return Err(BridgeError::SwapFailed);
+        }
+
+        // A positive `amount_out` below the caller's minimum is the pool
+        // under-delivering: report it as slippage, not as a pool failure.
+        if amount_out < min_target_amount {
+            return Err(BridgeError::SlippageExceeded);
         }
 
         let balance_after = target_token.balance(&contract_addr);
@@ -5763,17 +6643,22 @@ impl OnboardingBridge {
             return Err(BridgeError::SwapFailed);
         }
 
-        // Step 3: slippage check on final output.
-        if received_amount < min_target_amount {
-            return Err(BridgeError::SlippageExceeded);
-        }
+        // Enforce the (source, target_asset) daily limit on the gross amount
+        // received from the swap, so a target_asset limit cannot be bypassed
+        // by swapping into it. The source_asset check above still applies.
+        check_daily_limit(&env, &source, &target_asset, received_amount)?;
 
-        // Step 4: deduct fee in target_asset and forward net to target.
+        // Step 3: deduct fee in target_asset and forward net to target.
         let global_fee_bps = read_fee_bps(&env);
         let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &target_asset, global_fee_bps);
         let effective_fee_bps = get_effective_fee_bps(&env, &target_asset, tiered_fee_bps);
         let fee = calculate_fee(received_amount, effective_fee_bps)?;
         let net_amount = safe_math::safe_sub(received_amount, fee)?;
+
+        // Step 4: slippage check on the amount the target actually receives.
+        if net_amount < min_target_amount {
+            return Err(BridgeError::SlippageExceeded);
+        }
 
         if net_amount > 0 {
             target_token.transfer(&contract_addr, &target, &net_amount);
@@ -5782,7 +6667,9 @@ impl OnboardingBridge {
         update_asset_counters(&env, &target_asset, fee, net_amount)?;
         increment_source_bridged_volume(&env, &source, &target_asset, received_amount)?;
 
-        mint_loyalty_tokens(&env, &source);
+        if source != target {
+            mint_loyalty_tokens(&env, &source, net_amount);
+        }
 
         env.events().publish(
             ("SwapAndFunded", source_asset, target_asset, source, target),
@@ -5819,6 +6706,8 @@ impl OnboardingBridge {
     ///
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::ContractPaused`] — Contract is paused.
+    /// * [`BridgeError::InvalidPubkey`] — `pubkey` is not a valid, non-weak
+    ///   Ed25519 public key.
     ///
     /// # Events
     ///
@@ -5832,7 +6721,9 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         check_not_paused(&env)?;
         source.require_auth();
+        validate_pubkey(&pubkey)?;
         save_meta_signer(&env, &source, &pubkey);
+        extend_instance_ttl(&env);
         env.events()
             .publish(("MetaSignerRegistered", source), (pubkey,));
         Ok(())
@@ -5842,12 +6733,15 @@ impl OnboardingBridge {
     ///
     /// Requires `source.require_auth()`. Subsequent meta-transactions for the
     /// source are rejected until a new key is registered.
+    ///
+    /// Deliberately not gated on the pause flag: a leaked meta-tx key must be
+    /// revocable during a pause or after `emergency_migrate`.
     pub fn unregister_meta_signer(env: Env, source: Address) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
-        check_not_paused(&env)?;
         source.require_auth();
         clear_meta_signer(&env, &source);
+        extend_instance_ttl(&env);
         env.events().publish(("MetaSignerUnregistered", source), ());
         Ok(())
     }
@@ -6069,7 +6963,9 @@ impl OnboardingBridge {
 
         // execute_meta_fund replays the same transfer flow as fund_c_address on
         // the user's behalf, so it earns the same loyalty reward.
-        mint_loyalty_tokens(&env, &params.source);
+        if params.source != params.target {
+            mint_loyalty_tokens(&env, &params.source, net_amount);
+        }
 
         env.events().publish(
             (
@@ -6086,8 +6982,11 @@ impl OnboardingBridge {
     /// Returns `true` if the given meta-transaction nonce has already been used
     /// for `source`.
     ///
-    /// Call this before constructing a `MetaFundParams` to get the next safe nonce,
-    /// or to verify a pending meta-tx has not been replayed.
+    /// Nonces are *not* sequential: any unused `u64` is accepted for a source
+    /// and ordering is not enforced, so there is no "next nonce" to query.
+    /// Call this to check whether a specific nonce is still free before
+    /// constructing a `MetaFundParams`, or to verify a pending meta-tx has not
+    /// been replayed.
     ///
     /// # Arguments
     ///
@@ -6121,7 +7020,8 @@ pub struct MetaFundParams {
     pub asset: Address,
     /// Gross amount to transfer (fee deducted from this).
     pub amount: i128,
-    /// Monotonically-increasing per-user nonce; prevents replay.
+    /// Per-source replay-prevention nonce. Any unused `u64` is accepted;
+    /// ordering is not enforced (nonces need not be sequential or increasing).
     pub nonce: u64,
     /// Unix timestamp (seconds) after which this meta-tx is rejected.
     pub deadline: u64,

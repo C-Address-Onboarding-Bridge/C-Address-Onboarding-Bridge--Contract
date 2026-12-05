@@ -12,6 +12,7 @@ This document provides a comprehensive API reference for all exported classes, i
    - [InMemoryCache](#inmemorycache)
    - [EventSubscriber](#eventsubscriber)
 2. [Functions](#functions)
+   - [Meta-transaction Helpers](#meta-transaction-helpers)
    - [Retry Utilities](#retry-utilities)
    - [Observability Helpers](#observability-helpers)
 3. [Constants](#constants)
@@ -25,8 +26,6 @@ This document provides a comprehensive API reference for all exported classes, i
    - [ConfirmedTransactionResult](#confirmedtransactionresult)
    - [FundCAddressWithSwapOptions](#fundcaddresswithswapoptions)
    - [CrossChainFundOptions](#crosschainfundoptions)
-   - [CreateCOptions](#createcoptions)
-   - [CreateCAddressResult](#createcaddressresult)
    - [PaginatedResult](#paginatedresult)
    - [PaginationOptions](#paginationoptions)
    - [CostEstimate](#costestimate)
@@ -54,30 +53,66 @@ This document provides a comprehensive API reference for all exported classes, i
 
 Main entry point for interacting with the deployed Onboarding Bridge Soroban contract.
 
-Admin-authorized state-changing contract methods accept an optional final
-`nonce: Option<u64>` ABI argument. Pass `undefined` in SDK methods that expose
-the nonce to send `void` and use Stellar transaction replay protection; pass a
-sequential value to enforce per-admin ordering. For direct Soroban calls, append
-this argument to each of these methods:
+State-changing contract methods that take an optional final
+`nonce: Option<u64>` argument are listed below. The list was taken from the
+signatures in
+[`contracts/onboarding-bridge/src/lib.rs`](../contracts/onboarding-bridge/src/lib.rs),
+which remains the authoritative source. Pass `undefined` (or `void` in a
+direct Soroban call) to skip nonce enforcement and rely on Stellar's
+transaction sequence-number replay protection. Pass a sequential value to
+enforce per-caller ordering. For `withdraw_fees` the nonce belongs to the fee
+collector; for the others it belongs to the admin, except `initialize`, which
+runs before any admin exists.
 
-| Contract method | Arguments before nonce |
-|---|---|
-| `set_loyalty_token` | `token, amount_per_fund` |
-| `set_fee_tiers` | `tiers` |
-| `remove_relayer` | `pubkey` |
-| `set_relayer_threshold` | `threshold` |
-| `extend_instance_ttl` | `ttl` |
-| `extend_persistent_ttl` | `key_asset, ttl` |
-| `extend_source_persistent_ttl` | `source, asset, ttl` |
-| `set_max_instance_ttl` | `ttl` |
-| `set_max_persistent_ttl` | `ttl` |
-| `set_meta_tx_network_id` | `network_id` |
+| Contract method | Arguments before nonce | SDK method exposing the nonce |
+|---|---|---|
+| `initialize` | `admin, fee_collector, fee_bps` | — |
+| `set_fee_bps` | `new_fee_bps` | `setFee` |
+| `set_source_daily_limit` | `source, asset, limit_amount` | `setSourceDailyLimit` |
+| `set_asset_fee_cap` | `asset, max_fee_bps` | `setAssetFeeCap` |
+| `set_fee_collector` | `new_fee_collector` | `setFeeCollector` |
+| `propose_new_fee_collector` | `new_collector` | `proposeNewFeeCollector` |
+| `set_admin` | `new_admin` | `setAdmin` |
+| `propose_new_admin` | `new_admin` | `proposeNewAdmin` |
+| `clear_pending_admin` | — | — |
+| `clear_pending_fee_collector` | — | — |
+| `set_minimum_amount` | `amount` | `setMinimumAmount` |
+| `withdraw_fees` | `asset, amount` | `withdrawFees` (`options.nonce`) |
+| `set_max_withdraw_per_tx` | `amount` | `setMaxWithdrawPerTx` |
+| `set_referral_rate` | `bps` | `setReferralRate` |
+| `pause` | — | — |
+| `unpause` | — | — |
+| `upgrade` | `new_wasm_hash` | `upgrade` (`options.nonce`) |
+| `schedule_upgrade` | `new_wasm_hash` | `scheduleUpgrade` (`options.nonce`) |
+| `execute_upgrade` | `expected_hash` | `executeUpgrade` (`options.nonce`) |
+| `cancel_upgrade` | — | `cancelUpgrade` (`options.nonce`) |
+| `emergency_migrate` | `new_contract, migrate_data` | — |
+| `add_to_blocklist` | `address` | — |
+| `remove_from_blocklist` | `address` | — |
+| `add_to_allowlist` | `address` | — |
+| `remove_from_allowlist` | `address` | — |
+| `set_allowlist_mode` | `enabled` | — |
+| `reclaim_tokens` | `asset, amount, destination` | `reclaimTokens` (`options.nonce`) |
+| `add_asset` | `asset` | — |
+| `remove_asset` | `asset` | — |
+| `add_swap_pool` | `pool` | — |
+| `remove_swap_pool` | `pool` | — |
+| `set_loyalty_token` | `token, amount_per_fund` | `setLoyaltyToken` |
+| `set_fee_tiers` | `tiers` | `setFeeTiers` |
+| `add_relayer` | `pubkey` | `addRelayer` (`options.nonce`) |
+| `remove_relayer` | `pubkey` | `removeRelayer` (`options.nonce`) |
+| `set_relayer_threshold` | `threshold` | `setRelayerThreshold` |
+| `extend_instance_ttl` | `ttl` | — |
+| `extend_persistent_ttl` | `key_asset, ttl` | — |
+| `extend_source_persistent_ttl` | `source, asset, ttl` | — |
+| `set_max_instance_ttl` | `ttl` | — |
+| `set_max_persistent_ttl` | `ttl` | — |
 
-The SDK exposes nonce parameters on `setLoyaltyToken`, `setFeeTiers`,
-`removeRelayer` (in `RelayerManagementOptions`), and `setRelayerThreshold`.
-The six TTL and network-ID methods in the table do not have SDK convenience
-wrappers; call them through the contract client with the listed arguments
-followed by the optional nonce.
+The SDK exposes the nonce on the 21 methods named in the last column. It is
+either a trailing `nonce?` parameter or, where marked, a `nonce` field on the
+options object. The remaining 20 contract methods have no SDK wrapper that
+accepts a nonce. Call them through the contract client with the listed
+arguments followed by the optional nonce.
 
 #### Constructor
 
@@ -113,7 +148,7 @@ async fundCAddressWithSwap(
   sourceKeypair: any
 ): Promise<TransactionResult>
 ```
-Funds a C-address by first swapping a source asset to a target asset via DEX pools, deducting the fee, and forwarding the remaining net amount.
+Funds a C-address by first swapping a source asset to a target asset through a single DEX pool, deducting the fee, and forwarding the remaining net amount. The contract only supports single-hop swaps: `swapRoute` must contain exactly one whitelisted pool. Any other length returns `status: 'failed'` (naming `MultiHopNotSupported`) before any RPC call, instead of failing on-chain with `Error(Contract, #43)` after the fee is paid. `CachedContractClient.client.fundCAddressWithSwap` applies the same check.
 - **Parameters**:
   - `options`: [`FundCAddressWithSwapOptions`](#fundcaddresswithswapoptions)
   - `sourceKeypair`: `Keypair`
@@ -152,6 +187,82 @@ async commitFundAndWait(
 Submits a commit-reveal funding commitment and waits for the transaction to
 reach `SUCCESS` or `FAILED`. On success, `commitmentId` is decoded from the
 contract return value and can be passed to `revealFund` or `cancelCommitment`.
+
+##### `cancelCommitment`
+```ts
+async cancelCommitment(
+  commitmentId: string | number | bigint,
+  sourceKeypair: Keypair
+): Promise<TransactionResult>
+```
+Cancels an unrevealed commitment by calling `cancel_commitment(commitment_id: u64)`,
+which removes its persistent entry. Only the commitment's `source` can cancel
+(`source.require_auth()`), so `sourceKeypair` must be that account. Cancelling
+is allowed after the reveal deadline, so this is how a commitment that hit
+`CommitmentExpired` gets cleaned up.
+- **Parameters**:
+  - `commitmentId`: `string | number | bigint` — ID from [`commitFundAndWait`](#commitfundandwait). Must fit a `u64`.
+  - `sourceKeypair`: `Keypair` — the committing source account.
+- **Returns**: `Promise<TransactionResult>`. Errors follow the usual pattern: `status: 'failed'` with `error`.
+- **Contract errors**: `CommitmentNotFound` (#30), `CommitmentAlreadyRevealed` (#31).
+
+##### `registerMetaSigner`
+```ts
+async registerMetaSigner(
+  source: string,
+  pubkeyHex: string,
+  sourceKeypair: Keypair
+): Promise<TransactionResult>
+```
+Binds a 32-byte Ed25519 public key to `source` (`register_meta_signer`).
+[`executeMetaFund`](#executemetafund) rejects every call with
+`MetaTxPubkeySourceMismatch` (#49) until the signing key is registered here.
+Requires `source` auth.
+
+##### `unregisterMetaSigner`
+```ts
+async unregisterMetaSigner(source: string, sourceKeypair: Keypair): Promise<TransactionResult>
+```
+Removes the key bound to `source` (`unregister_meta_signer`). Later meta-funds
+for `source` fail until a new key is registered. Requires `source` auth.
+
+##### `queryMetaSigner`
+```ts
+async queryMetaSigner(source: string): Promise<string | null>
+```
+Returns the registered public key as hex, or `null` when none is registered (`query_meta_signer`).
+
+##### `isMetaTxNonceUsed`
+```ts
+async isMetaTxNonceUsed(source: string, nonce: string | number | bigint): Promise<boolean>
+```
+Returns `true` if `nonce` has already been consumed for `source` (`query_meta_tx_nonce_used`).
+
+##### `executeMetaFund`
+```ts
+async executeMetaFund(
+  options: ExecuteMetaFundOptions,
+  relayerKeypair: Keypair
+): Promise<TransactionResult>
+```
+Submits a user-signed meta-fund as a relayer (`execute_meta_fund`). It
+succeeds only when all of these hold:
+1. **Registered signer**: `options.pubkey` is the key `params.source` registered with [`registerMetaSigner`](#registermetasigner).
+2. **Allowance**: `params.source` has approved the bridge contract on `params.asset` for at least `params.amount`, through the token's `approve(source, bridgeContractId, amount, expirationLedger)`. The bridge pulls funds with `transfer_from`, so the relayer's transaction carries no auth from the source.
+3. **Signature**: `options.signature` signs the payload from [`computeMetaFundPayload`](#computemetafundpayload). [`signMetaFund`](#signmetafund) returns `pubkey` and `signature` together.
+4. `params.nonce` is unused, `params.deadline` has not passed, and `params.networkId` equals the ledger's network id (SHA-256 of the passphrase).
+- **Example**:
+```ts
+import { signMetaFund } from '@stellar/c-address-onboarding-bridge-sdk';
+
+// One-time setup, signed by the user:
+await sdk.registerMetaSigner(user.publicKey(), user.rawPublicKey().toString('hex'), user);
+// ...plus a token approve() of the bridge for the amount.
+
+const params = { networkId, source: user.publicKey(), target, asset, amount: '500', nonce: 0, deadline };
+const { pubkey, signature } = signMetaFund(params, contractId, user);
+await sdk.executeMetaFund({ params, pubkey, signature }, relayerKeypair);
+```
 
 ##### `fundCAddressTimelockedAndWait`
 ```ts
@@ -228,9 +339,9 @@ async getCAddressBalance(
   asset: string
 ): Promise<string>
 ```
-Queries the balance of a C-address for a specific whitelisted token.
+Queries the token balance of any address (G-address or C-address) for a specific whitelisted token.
 - **Parameters**:
-  - `cAddress`: `string` — Target contract address.
+  - `cAddress`: `string` — The address to query (G-address or C-address).
   - `asset`: `string` — Token contract address.
 - **Returns**: `Promise<string>` (in the smallest unit of the token)
 
@@ -326,7 +437,7 @@ async proposeNewAdmin(
   adminKeypair: Keypair
 ): Promise<TransactionResult>
 ```
-Proposes an admin handover (admin only). Prefer this over `setAdmin` — it proves the new admin controls the key (via `acceptAdmin`) before the role moves.
+Proposes an admin handover (admin only). Prefer this over `setAdmin` — it proves the new admin controls the key (via `acceptAdmin`) before the role moves. Until it is accepted, the proposal can be cancelled with [`clearPendingAdmin`](#clearpendingadmin). Do this if the wrong address was proposed, because that address can call `accept_admin` until the proposal is cleared.
 - **Parameters**:
   - `newAdmin`: `string` — Proposed admin's G-address.
   - `adminKeypair`: `Keypair`
@@ -355,7 +466,7 @@ async proposeNewFeeCollector(
   adminKeypair: Keypair
 ): Promise<TransactionResult>
 ```
-Proposes a fee-collector handover (admin only). Prefer this over `setFeeCollector` — it proves the new collector controls the key (via `acceptFeeCollector`) before the role moves.
+Proposes a fee-collector handover (admin only). Prefer this over `setFeeCollector` — it proves the new collector controls the key (via `acceptFeeCollector`) before the role moves. Until it is accepted, the proposal can be cancelled with [`clearPendingFeeCollector`](#clearpendingfeecollector).
 - **Parameters**:
   - `newCollector`: `string` — Proposed collector's G-address.
   - `adminKeypair`: `Keypair`
@@ -376,6 +487,32 @@ async getPendingFeeCollector(): Promise<string | null>
 ```
 Returns the pending fee collector's G-address, or `null` if there is no pending handover.
 - **Returns**: `Promise<string | null>`
+
+##### `clearPendingAdmin`
+```ts
+async clearPendingAdmin(
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Cancels a pending admin handover started with [`proposeNewAdmin`](#proposenewadmin) (`clear_pending_admin(nonce)`). Admin only.
+- **Parameters**:
+  - `adminKeypair`: `Keypair` — the current admin.
+  - `nonce`: optional sequential admin nonce, sent as `u64` or `void` when omitted.
+- **Returns**: `Promise<TransactionResult>`
+
+##### `clearPendingFeeCollector`
+```ts
+async clearPendingFeeCollector(
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Cancels a pending fee-collector handover started with [`proposeNewFeeCollector`](#proposenewfeecollector) (`clear_pending_fee_collector(nonce)`). Admin only.
+- **Parameters**:
+  - `adminKeypair`: `Keypair` — the current admin.
+  - `nonce`: optional sequential admin nonce, sent as `u64` or `void` when omitted.
+- **Returns**: `Promise<TransactionResult>`
 
 ##### `upgrade`
 ```ts
@@ -398,10 +535,44 @@ async fundCrosschain(
 ): Promise<TransactionResult>
 ```
 Submits a cross-chain funding transaction verified with relayer signatures (relayer only).
+The payout is drawn from the cross-chain liquidity reserve for `asset`. If the
+reserve is too small, the contract rejects the call with
+`InsufficientCrossChainReserve`, so check [`getCrosschainReserve`](#getcrosschainreserve)
+first and top up with [`fundCrosschainReserve`](#fundcrosschainreserve).
 - **Parameters**:
   - `options`: [`CrossChainFundOptions`](#crosschainfundoptions)
   - `relayerKeypair`: `Keypair`
 - **Returns**: `Promise<TransactionResult>`
+
+##### `fundCrosschainReserve`
+```ts
+async fundCrosschainReserve(
+  options: { asset: string; amount: string | number | bigint },
+  adminKeypair: Keypair
+): Promise<TransactionResult>
+```
+Moves `amount` of `asset` from the admin into the cross-chain reserve
+(`fund_crosschain_reserve(asset, amount)`). Admin only. Unlike most admin
+setters it takes exactly two arguments and **no nonce**. `amount` must be a
+positive `i128`, and `asset` must be whitelisted.
+
+##### `withdrawCrosschainReserve`
+```ts
+async withdrawCrosschainReserve(
+  options: { asset: string; amount: string | number | bigint },
+  adminKeypair: Keypair
+): Promise<TransactionResult>
+```
+Returns unused reserve liquidity to the admin (`withdraw_crosschain_reserve(asset, amount)`).
+Admin only, no nonce. Fails with `InsufficientCrossChainReserve` if `amount`
+exceeds the reserve.
+
+##### `getCrosschainReserve`
+```ts
+async getCrosschainReserve(asset: string): Promise<string>
+```
+Returns the reserve balance for `asset` (`query_crosschain_reserve`) as a
+decimal string in the asset's smallest unit. Throws on RPC or contract error.
 
 ##### `addRelayer`
 ```ts
@@ -455,17 +626,6 @@ async queryRelayerThreshold(): Promise<number>
 Queries the current signature threshold for cross-chain transactions.
 - **Returns**: `Promise<number>`
 
-##### `createCAddress`
-```ts
-async createCAddress(
-  options: CreateCOptions
-): Promise<CreateCAddressResult>
-```
-Deploys a new C-address contract deterministically and optionally funds it immediately.
-- **Parameters**:
-  - `options`: [`CreateCOptions`](#createcoptions)
-- **Returns**: `Promise<CreateCAddressResult>`
-
 ##### `queryIsRelayer`
 ```ts
 async queryIsRelayer(pubkeyHex: string): Promise<boolean>
@@ -474,6 +634,142 @@ Checks if a given public key (hex) is a registered relayer.
 - **Parameters**:
   - `pubkeyHex`: `string`
 - **Returns**: `Promise<boolean>`
+
+##### `addAsset`
+```ts
+async addAsset(
+  asset: string,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Adds a token contract address to the asset whitelist (admin only). Only whitelisted
+assets can be used in `fundCAddress` and batch calls.
+- **Parameters**:
+  - `asset`: `string` — Token contract address (C-address).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce (`string | number | bigint`)
+- **Returns**: `Promise<TransactionResult>`
+
+##### `removeAsset`
+```ts
+async removeAsset(
+  asset: string,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Removes a token contract address from the asset whitelist (admin only). After removal,
+funding calls that reference this asset return `AssetNotWhitelisted`.
+- **Parameters**:
+  - `asset`: `string` — Token contract address (C-address).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce (`string | number | bigint`)
+- **Returns**: `Promise<TransactionResult>`
+
+##### `addSwapPool`
+```ts
+async addSwapPool(
+  pool: string,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Adds a DEX pool contract address to the swap-pool whitelist (admin only). Only
+whitelisted pools may appear in the `swap_route` passed to `fundCAddressWithSwap`.
+- **Parameters**:
+  - `pool`: `string` — DEX pool contract address (C-address).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce (`string | number | bigint`)
+- **Returns**: `Promise<TransactionResult>`
+
+##### `removeSwapPool`
+```ts
+async removeSwapPool(
+  pool: string,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Removes a DEX pool contract address from the swap-pool whitelist (admin only). After
+removal, `fundCAddressWithSwap` calls referencing this pool return `PoolNotWhitelisted`.
+- **Parameters**:
+  - `pool`: `string` — DEX pool contract address (C-address).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce (`string | number | bigint`)
+- **Returns**: `Promise<TransactionResult>`
+
+##### `setSourceDailyLimit`
+```ts
+async setSourceDailyLimit(
+  source: string,
+  asset: string,
+  limitAmount: string | number | bigint,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Sets the daily transfer limit for a (source, asset) pair (admin only). A limit
+of `0` means unrestricted. `fundCAddress` returns `DailyLimitExceeded` when the
+cumulative daily volume exceeds the limit.
+- **Parameters**:
+  - `source`: `string` — Source G-address.
+  - `asset`: `string` — Token contract C-address.
+  - `limitAmount`: `string | number | bigint` — Daily limit (≥ 0).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce
+- **Returns**: `Promise<TransactionResult>`
+
+##### `setAssetFeeCap`
+```ts
+async setAssetFeeCap(
+  asset: string,
+  maxFeeBps: number,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Sets a per-asset fee cap in basis points (admin only). The effective fee for
+`asset` is `min(global_fee_bps, cap)`. Must be ≤ 1000.
+- **Parameters**:
+  - `asset`: `string` — Token contract C-address.
+  - `maxFeeBps`: `number` — Cap in basis points (0–1000).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce
+- **Returns**: `Promise<TransactionResult>`
+
+##### `setMinimumAmount`
+```ts
+async setMinimumAmount(
+  amount: string | number | bigint,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Sets the global minimum transfer amount (admin only). `fundCAddress` rejects
+amounts below this value. A value of `0` disables the minimum.
+- **Parameters**:
+  - `amount`: `string | number | bigint` — Minimum amount (≥ 0).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce
+- **Returns**: `Promise<TransactionResult>`
+
+##### `setMaxWithdrawPerTx`
+```ts
+async setMaxWithdrawPerTx(
+  amount: string | number | bigint,
+  adminKeypair: Keypair,
+  nonce?: string | number | bigint
+): Promise<TransactionResult>
+```
+Sets the maximum withdrawable amount per `withdrawFees` transaction (admin
+only). `withdrawFees` returns `WithdrawExceedsLimit` when exceeded. A value of
+`0` disables the limit.
+- **Parameters**:
+  - `amount`: `string | number | bigint` — Max withdraw per tx (≥ 0).
+  - `adminKeypair`: `Keypair`
+  - `nonce`: optional sequential admin nonce
+- **Returns**: `Promise<TransactionResult>`
 
 ##### `getWhitelistedAssets`
 ```ts
@@ -509,6 +805,126 @@ lists the full allowlist.
 - **Parameters**:
   - `address`: `string`
 - **Returns**: `Promise<boolean>`
+
+##### `isAssetWhitelisted`
+```ts
+async isAssetWhitelisted(asset: string): Promise<boolean>
+```
+Checks whether a token contract address is on the asset whitelist. Only whitelisted
+assets can be used in `fundCAddress` and batch calls.
+- **Parameters**:
+  - `asset`: `string` — Token contract address (C-address).
+- **Returns**: `Promise<boolean>`
+
+##### `isPoolWhitelisted`
+```ts
+async isPoolWhitelisted(pool: string): Promise<boolean>
+```
+Checks whether a DEX pool contract address is on the swap-pool whitelist. Only
+whitelisted pools may appear in the `swap_route` passed to `fundCAddressWithSwap`.
+- **Parameters**:
+  - `pool`: `string` — DEX pool contract address (C-address).
+- **Returns**: `Promise<boolean>`
+
+##### `querySourceDailyLimit`
+```ts
+async querySourceDailyLimit(source: string, asset: string): Promise<string>
+```
+Queries the daily transfer limit for a (source, asset) pair. Returns `'0'` if
+no limit is configured (unrestricted).
+- **Parameters**:
+  - `source`: `string` — Source G-address.
+  - `asset`: `string` — Token contract C-address.
+- **Returns**: `Promise<string>`
+
+##### `queryAssetFeeCap`
+```ts
+async queryAssetFeeCap(asset: string): Promise<number>
+```
+Queries the per-asset fee cap in basis points. Returns `1000` if no cap has
+been set (global rate applies uncapped).
+- **Parameters**:
+  - `asset`: `string` — Token contract C-address.
+- **Returns**: `Promise<number>`
+
+##### `queryMaxWithdrawPerTx`
+```ts
+async queryMaxWithdrawPerTx(): Promise<string>
+```
+Queries the maximum withdrawable amount per `withdrawFees` transaction. Returns
+`'0'` if no limit is configured.
+- **Returns**: `Promise<string>`
+
+##### TTL maintenance
+
+Wrappers for the contract's storage-TTL entry points. The admin-only ones take
+an optional trailing `nonce` (sent as `void` when omitted). The three
+per-entry extenders take no nonce and need no admin auth: any account can pay
+to keep an entry alive. That matters for a timelock with a distant
+`release_time`, which can be archived before it is claimable unless someone
+calls [`extendTimelockTtl`](#extendtimelockttl). All `ttl` values are ledgers
+(`u32`). Call [`queryTtlConfig`](#queryttlconfig) for the caps.
+
+| SDK method | Contract call | Auth |
+|---|---|---|
+| [`extendInstanceTtl`](#extendinstancettl) | `extend_instance_ttl(ttl, nonce?)` | admin |
+| [`extendPersistentTtl`](#extendpersistentttl) | `extend_persistent_ttl(key_asset, ttl, nonce?)` | admin |
+| [`extendSourcePersistentTtl`](#extendsourcepersistentttl) | `extend_source_persistent_ttl(source, asset, ttl, nonce?)` | admin |
+| [`extendTimelockTtl`](#extendtimelockttl) | `extend_timelock_ttl(id, ttl)` | any signer |
+| [`extendCommitmentTtl`](#extendcommitmentttl) | `extend_commitment_ttl(id, ttl)` | any signer |
+| [`extendRelayerTtl`](#extendrelayerttl) | `extend_relayer_ttl(pubkey, ttl)` | any signer |
+| [`setMaxInstanceTtl`](#setmaxinstancettl) | `set_max_instance_ttl(ttl, nonce?)` | admin |
+| [`setMaxPersistentTtl`](#setmaxpersistentttl) | `set_max_persistent_ttl(ttl, nonce?)` | admin |
+| [`queryTtlConfig`](#queryttlconfig) | `query_ttl_config()` | read-only |
+
+##### `extendInstanceTtl`
+```ts
+async extendInstanceTtl(ttl: number, adminKeypair: Keypair, nonce?: string | number | bigint): Promise<TransactionResult>
+```
+
+##### `extendPersistentTtl`
+```ts
+async extendPersistentTtl(keyAsset: string, ttl: number, adminKeypair: Keypair, nonce?: string | number | bigint): Promise<TransactionResult>
+```
+
+##### `extendSourcePersistentTtl`
+```ts
+async extendSourcePersistentTtl(source: string, asset: string, ttl: number, adminKeypair: Keypair, nonce?: string | number | bigint): Promise<TransactionResult>
+```
+
+##### `extendTimelockTtl`
+```ts
+async extendTimelockTtl(id: string | number | bigint, ttl: number, signerKeypair: Keypair): Promise<TransactionResult>
+```
+
+##### `extendCommitmentTtl`
+```ts
+async extendCommitmentTtl(id: string | number | bigint, ttl: number, signerKeypair: Keypair): Promise<TransactionResult>
+```
+
+##### `extendRelayerTtl`
+```ts
+async extendRelayerTtl(pubkeyHex: string, ttl: number, signerKeypair: Keypair): Promise<TransactionResult>
+```
+`pubkeyHex` is the relayer's 32-byte Ed25519 key as 64 lowercase hex characters
+(validated with `assertRelayerPubkey` before any RPC call).
+
+##### `setMaxInstanceTtl`
+```ts
+async setMaxInstanceTtl(ttl: number, adminKeypair: Keypair, nonce?: string | number | bigint): Promise<TransactionResult>
+```
+
+##### `setMaxPersistentTtl`
+```ts
+async setMaxPersistentTtl(ttl: number, adminKeypair: Keypair, nonce?: string | number | bigint): Promise<TransactionResult>
+```
+
+##### `queryTtlConfig`
+```ts
+async queryTtlConfig(): Promise<TtlConfig>
+```
+Returns `{ maxInstanceTtl, maxPersistentTtl, hardCeiling, criticalThreshold }`
+(all in ledgers) instead of the raw `(u32, u32, u32, u32)` tuple.
 
 ##### `estimateCost`
 ```ts
@@ -801,6 +1217,32 @@ subscriber.destroy();
 
 ## Functions
 
+### Meta-transaction Helpers
+
+##### `computeMetaFundPayload`
+```ts
+function computeMetaFundPayload(params: MetaFundParams, contractId: string): Buffer
+```
+Returns the 32-byte hash that `execute_meta_fund` verifies, built exactly as
+the contract builds it:
+```text
+sha256("meta_fund" || network_id || sha256(contract_strkey) ||
+       sha256(source_strkey) || sha256(target_strkey) || sha256(asset_strkey) ||
+       amount_be16 || nonce_be8 || deadline_be8)
+```
+`params.networkId` is the hex SHA-256 of the network passphrase. Throws on a
+malformed `networkId`, a non-positive or oversized `amount`, or a `nonce` /
+`deadline` outside `u64`. A fixed vector is shared with the contract test
+`test_meta_fund_payload_matches_sdk_vector`.
+
+##### `signMetaFund`
+```ts
+function signMetaFund(params: MetaFundParams, contractId: string, keypair: Keypair): SignedMetaFund
+```
+Signs the payload with `keypair` and returns `{ payloadHash, pubkey, signature }`
+as hex strings, ready to pass to [`executeMetaFund`](#executemetafund). The
+`pubkey` must already be registered via [`registerMetaSigner`](#registermetasigner).
+
 ### Retry Utilities
 
 Exported from the SDK root for use with any async operation, not just SDK calls.
@@ -1042,8 +1484,8 @@ Input details for swap-and-bridge operations.
 | `sourceAsset` | `string` | Token contract address held by the source. |
 | `targetAsset` | `string` | Token contract address the target receives. |
 | `sourceAmount` | `string` | Raw input amount of the source asset. |
-| `minTargetAmount` | `string` | Minimum acceptable amount of the target asset (slippage limit). |
-| `swapRoute` | `string[]` | Ordered array of DEX pool contract addresses. |
+| `minTargetAmount` | `string` | Minimum acceptable amount of the target asset the target receives after the protocol fee (slippage limit). |
+| `swapRoute` | `string[]` | Exactly one whitelisted DEX pool contract address. Multi-hop routes are not supported; any other length is rejected with `MultiHopNotSupported`. |
 
 ---
 
@@ -1058,27 +1500,6 @@ Parameters for bridge relay submissions.
 | `asset` | `string` | Whitelisted token contract on Soroban. |
 | `amount` | `string` | Total gross amount. |
 | `sigs` | `RelayerSig[]` | Attestations signed by authorized relayers. |
-
----
-
-### `CreateCOptions`
-Options to deploy a new C-address contract deterministically.
-
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `deployerKeypair` | `any` | Deployer's keypair. |
-| `salt` | `string` | *Optional*. 32-byte hex salt for address derivation. |
-| `initialFunds` | `{ asset: string, amount: string }` | *Optional*. Initial transfer details. |
-
----
-
-### `CreateCAddressResult`
-The return value of C-address deployment.
-
-| Field | Type | Description |
-| :--- | :--- | :--- |
-| `cAddress` | `string` | Deployed contract C-address. |
-| `txHash` | `string` | Transaction hash. |
 
 ---
 
@@ -1287,6 +1708,7 @@ Catch-all for contract events without a dedicated type.
 The SDK performs frontend validation on Stellar address inputs using the following functions:
 - `assertAccountAddress(address: string, field: string)`: Validates that the input is a valid Stellar G-address (ed25519 public key). Throws if validation fails.
 - `assertContractAddress(address: string, field: string)`: Validates that the input is a valid Stellar contract C-address. Throws if validation fails.
+- `assertSingleHopSwapRoute(route: string[])`: Throws unless `route` has exactly one entry; the contract rejects other lengths with `MultiHopNotSupported` (#43).
 
 ---
 
@@ -1357,7 +1779,7 @@ useEffect(() => {
 
 #### 1. `SlippageExceeded` Reverts
 - **Scenario**: A swap-and-bridge transaction using `fundCAddressWithSwap` fails on-chain.
-- **Cause**: The price of the asset fluctuated on the DEX, causing the output of the swap to drop below `minTargetAmount`.
+- **Cause**: The price of the asset fluctuated on the DEX, causing the post-fee output of the swap to drop below `minTargetAmount`.
 - **Solution**: Increase the `minTargetAmount` tolerance slightly (higher slippage allowance) or execute the swap in a less volatile window.
 
 #### 2. `Invalid account address` / `Invalid contract address`

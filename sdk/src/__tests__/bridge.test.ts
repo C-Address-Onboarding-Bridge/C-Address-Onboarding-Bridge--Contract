@@ -1,5 +1,6 @@
 import { OnboardingBridgeSDK, BASE_RESERVE_STROOPS } from "../bridge";
 import { OffRampIntegration } from "../offramp";
+import * as observability from "../observability";
 import {
   rpc,
   Contract,
@@ -1181,6 +1182,126 @@ describe("OnboardingBridgeSDK", () => {
     });
   });
 
+  describe("fundCAddressWithSwap route length", () => {
+    const base = {
+      source: MOCK_ADDRESS,
+      target: MOCK_ASSET,
+      sourceAsset: MOCK_ASSET,
+      targetAsset: MOCK_ASSET,
+      sourceAmount: "1000",
+      minTargetAmount: "900",
+    };
+
+    it.each([
+      ["an empty route", [] as string[]],
+      ["a two-pool route", [MOCK_ASSET, MOCK_ASSET]],
+    ])("rejects %s before any RPC call", async (_label, swapRoute) => {
+      const result = await sdk.fundCAddressWithSwap({ ...base, swapRoute }, mockKeypair);
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/MultiHopNotSupported/);
+      expect(mockProvider.getAccount).not.toHaveBeenCalled();
+      expect(mockProvider.sendTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("cancelCommitment", () => {
+    let rpcHookSpy: jest.SpyInstance;
+    beforeEach(() => {
+      rpcHookSpy = jest
+        .spyOn(observability, "withRpcHook")
+        .mockImplementation(async (_hooks: any, _method: any, _params: any, fn: any) => fn());
+    });
+    afterEach(() => rpcHookSpy.mockRestore());
+
+    it("returns pending once the transaction is submitted", async () => {
+      const result = await sdk.cancelCommitment(7n, mockKeypair);
+      expect(result).toEqual({ hash: "mock_tx_hash", status: "pending" });
+      expect(mockProvider.sendTransaction).toHaveBeenCalled();
+    });
+
+    it("calls cancel_commitment with exactly one u64 argument", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.cancelCommitment("42", mockKeypair);
+
+      expect(nativeToScVal).toHaveBeenCalledWith(42n, { type: "u64" });
+      const calls = contract.call.mock.calls.filter((c: any[]) => c[0] === "cancel_commitment");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toHaveLength(2); // method name + commitment_id
+      expect(mockProvider.getAccount).toHaveBeenCalledWith(MOCK_ADDRESS);
+    });
+
+    it("returns failed without an RPC call for an out-of-range id", async () => {
+      const result = await sdk.cancelCommitment(-1, mockKeypair);
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/u64/);
+      expect(mockProvider.getAccount).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("meta signer management", () => {
+    // Pass withRpcHook straight through so these tests exercise the new
+    // wrappers independently of the withRpcHook finally-block bug (#1121).
+    let rpcHookSpy: jest.SpyInstance;
+    beforeEach(() => {
+      rpcHookSpy = jest
+        .spyOn(observability, "withRpcHook")
+        .mockImplementation(async (_hooks: any, _method: any, _params: any, fn: any) => fn());
+    });
+    afterEach(() => rpcHookSpy.mockRestore());
+
+    it("registerMetaSigner calls register_meta_signer(source, pubkey)", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.registerMetaSigner(MOCK_ADDRESS, "ab".repeat(32), mockKeypair);
+
+      const calls = contract.call.mock.calls.filter((c: any[]) => c[0] === "register_meta_signer");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toHaveLength(3);
+      expect(xdr.ScVal.scvBytes).toHaveBeenCalledWith(Buffer.from("ab".repeat(32), "hex"));
+    });
+
+    it("registerMetaSigner rejects a malformed pubkey before any RPC call", async () => {
+      const result = await sdk.registerMetaSigner(MOCK_ADDRESS, "abc", mockKeypair);
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/32-byte hex/);
+      expect(mockProvider.getAccount).not.toHaveBeenCalled();
+    });
+
+    it("unregisterMetaSigner calls unregister_meta_signer(source)", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.unregisterMetaSigner(MOCK_ADDRESS, mockKeypair);
+
+      const calls = contract.call.mock.calls.filter((c: any[]) => c[0] === "unregister_meta_signer");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toHaveLength(2);
+    });
+
+    it("queryMetaSigner returns the registered key as hex", async () => {
+      (scValToNative as jest.Mock).mockReturnValue(Buffer.from("cd".repeat(32), "hex"));
+      mockProvider.simulateTransaction.mockResolvedValue({ results: [{ retval: {} }] });
+
+      await expect(sdk.queryMetaSigner(MOCK_ADDRESS)).resolves.toBe("cd".repeat(32));
+    });
+
+    it("queryMetaSigner returns null when no key is registered", async () => {
+      (scValToNative as jest.Mock).mockReturnValue(null);
+      mockProvider.simulateTransaction.mockResolvedValue({ results: [{ retval: {} }] });
+
+      await expect(sdk.queryMetaSigner(MOCK_ADDRESS)).resolves.toBeNull();
+    });
+
+    it("isMetaTxNonceUsed returns the contract boolean", async () => {
+      (scValToNative as jest.Mock).mockReturnValue(true);
+      mockProvider.simulateTransaction.mockResolvedValue({ results: [{ retval: {} }] });
+
+      await expect(sdk.isMetaTxNonceUsed(MOCK_ADDRESS, 3)).resolves.toBe(true);
+      expect(nativeToScVal).toHaveBeenCalledWith(3n, { type: "u64" });
+    });
+  });
+
   describe("upgrade", () => {
     it("submits upgrade with wasm hash and optional nonce", async () => {
       const result = await sdk.upgrade(
@@ -2008,6 +2129,389 @@ describe("OnboardingBridgeSDK", () => {
     });
   });
 
+  describe("isAssetWhitelisted", () => {
+    it("calls query_is_asset_whitelisted and returns its boolean result", async () => {
+      (scValToNative as jest.Mock).mockReturnValue(true);
+      mockProvider.simulateTransaction.mockResolvedValue({
+        results: [{ retval: {} }],
+      });
+
+      const result = await sdk.isAssetWhitelisted(MOCK_ASSET);
+
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+      expect(contract.call).toHaveBeenCalledWith(
+        "query_is_asset_whitelisted",
+        expect.anything(),
+      );
+      expect(result).toBe(true);
+    });
+
+    it("returns false when no results", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({});
+
+      const result = await sdk.isAssetWhitelisted(MOCK_ASSET);
+
+      expect(result).toBe(false);
+    });
+
+    it("throws on simulation error", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({ error: "fail" });
+
+      await expect(sdk.isAssetWhitelisted(MOCK_ASSET)).rejects.toThrow(
+        "Failed to query asset whitelist status",
+      );
+    });
+
+    it("rejects a G-address before simulation", async () => {
+      await expect(sdk.isAssetWhitelisted(MOCK_ADDRESS)).rejects.toThrow(
+        'Invalid contract address for "asset"',
+      );
+      expect(mockProvider.simulateTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("isPoolWhitelisted", () => {
+    it("calls query_is_pool_whitelisted and returns its boolean result", async () => {
+      (scValToNative as jest.Mock).mockReturnValue(true);
+      mockProvider.simulateTransaction.mockResolvedValue({
+        results: [{ retval: {} }],
+      });
+
+      const result = await sdk.isPoolWhitelisted(MOCK_ASSET);
+
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+      expect(contract.call).toHaveBeenCalledWith(
+        "query_is_pool_whitelisted",
+        expect.anything(),
+      );
+      expect(result).toBe(true);
+    });
+
+    it("returns false when no results", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({});
+
+      const result = await sdk.isPoolWhitelisted(MOCK_ASSET);
+
+      expect(result).toBe(false);
+    });
+
+    it("throws on simulation error", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({ error: "fail" });
+
+      await expect(sdk.isPoolWhitelisted(MOCK_ASSET)).rejects.toThrow(
+        "Failed to query pool whitelist status",
+      );
+    });
+
+    it("rejects a G-address before simulation", async () => {
+      await expect(sdk.isPoolWhitelisted(MOCK_ADDRESS)).rejects.toThrow(
+        'Invalid contract address for "pool"',
+      );
+      expect(mockProvider.simulateTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("addAsset", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.addAsset(MOCK_ASSET, mockKeypair);
+
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls add_asset with Address ScVal and nonce ScVal", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.addAsset(MOCK_ASSET, mockKeypair, 1);
+
+      expect(contract.call).toHaveBeenCalledWith(
+        "add_asset",
+        expect.anything(), // Address ScVal for asset
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when asset is a G-address", async () => {
+      const result = await sdk.addAsset(MOCK_ADDRESS, mockKeypair);
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/Invalid contract address for "asset"/);
+    });
+  });
+
+  describe("removeAsset", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.removeAsset(MOCK_ASSET, mockKeypair);
+
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls remove_asset with Address ScVal and nonce ScVal", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.removeAsset(MOCK_ASSET, mockKeypair, 2);
+
+      expect(contract.call).toHaveBeenCalledWith(
+        "remove_asset",
+        expect.anything(), // Address ScVal for asset
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when asset is a G-address", async () => {
+      const result = await sdk.removeAsset(MOCK_ADDRESS, mockKeypair);
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/Invalid contract address for "asset"/);
+    });
+  });
+
+  describe("addSwapPool", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.addSwapPool(MOCK_ASSET, mockKeypair);
+
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls add_swap_pool with Address ScVal and nonce ScVal", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.addSwapPool(MOCK_ASSET, mockKeypair, 3);
+
+      expect(contract.call).toHaveBeenCalledWith(
+        "add_swap_pool",
+        expect.anything(), // Address ScVal for pool
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when pool is a G-address", async () => {
+      const result = await sdk.addSwapPool(MOCK_ADDRESS, mockKeypair);
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/Invalid contract address for "pool"/);
+    });
+  });
+
+  describe("removeSwapPool", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.removeSwapPool(MOCK_ASSET, mockKeypair);
+
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls remove_swap_pool with Address ScVal and nonce ScVal", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+
+      await sdk.removeSwapPool(MOCK_ASSET, mockKeypair, 4);
+
+      expect(contract.call).toHaveBeenCalledWith(
+        "remove_swap_pool",
+        expect.anything(), // Address ScVal for pool
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when pool is a G-address", async () => {
+      const result = await sdk.removeSwapPool(MOCK_ADDRESS, mockKeypair);
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/Invalid contract address for "pool"/);
+    });
+  });
+
+  describe("setSourceDailyLimit", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.setSourceDailyLimit(
+        MOCK_ADDRESS, MOCK_ASSET, "1000000", mockKeypair,
+      );
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls set_source_daily_limit with Address, Address, i128, nonce ScVals", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+      await sdk.setSourceDailyLimit(MOCK_ADDRESS, MOCK_ASSET, "500", mockKeypair, 7);
+      expect(contract.call).toHaveBeenCalledWith(
+        "set_source_daily_limit",
+        expect.anything(), // source Address ScVal
+        expect.anything(), // asset Address ScVal
+        expect.anything(), // i128 ScVal
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when source is a C-address", async () => {
+      const result = await sdk.setSourceDailyLimit(
+        MOCK_ASSET, MOCK_ASSET, "100", mockKeypair,
+      );
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/Invalid account address for "source"/);
+    });
+
+    it("returns failed status when limitAmount is negative", async () => {
+      const result = await sdk.setSourceDailyLimit(
+        MOCK_ADDRESS, MOCK_ASSET, "-1", mockKeypair,
+      );
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/non-negative i128/);
+    });
+  });
+
+  describe("setAssetFeeCap", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.setAssetFeeCap(MOCK_ASSET, 50, mockKeypair);
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls set_asset_fee_cap with Address, u32, nonce ScVals", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+      await sdk.setAssetFeeCap(MOCK_ASSET, 50, mockKeypair, 3);
+      expect(contract.call).toHaveBeenCalledWith(
+        "set_asset_fee_cap",
+        expect.anything(), // asset Address ScVal
+        expect.anything(), // u32 ScVal
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when maxFeeBps exceeds 1000", async () => {
+      const result = await sdk.setAssetFeeCap(MOCK_ASSET, 1001, mockKeypair);
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/between 0 and 1000/);
+    });
+  });
+
+  describe("setMinimumAmount", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.setMinimumAmount("1000", mockKeypair);
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls set_minimum_amount with i128, nonce ScVals", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+      await sdk.setMinimumAmount("1000", mockKeypair, 5);
+      expect(contract.call).toHaveBeenCalledWith(
+        "set_minimum_amount",
+        expect.anything(), // i128 ScVal
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when amount is negative", async () => {
+      const result = await sdk.setMinimumAmount("-1", mockKeypair);
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/non-negative i128/);
+    });
+  });
+
+  describe("setMaxWithdrawPerTx", () => {
+    it("returns pending status on success", async () => {
+      const result = await sdk.setMaxWithdrawPerTx("5000000", mockKeypair);
+      expect(result.status).toBe("pending");
+    });
+
+    it("calls set_max_withdraw_per_tx with i128, nonce ScVals", async () => {
+      const contract = (Contract as jest.Mock).mock.results[0].value;
+      await sdk.setMaxWithdrawPerTx("5000000", mockKeypair, 9);
+      expect(contract.call).toHaveBeenCalledWith(
+        "set_max_withdraw_per_tx",
+        expect.anything(), // i128 ScVal
+        expect.anything(), // nonce ScVal
+      );
+    });
+
+    it("returns failed status when amount is negative", async () => {
+      const result = await sdk.setMaxWithdrawPerTx("-1", mockKeypair);
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/non-negative i128/);
+    });
+  });
+
+  describe("querySourceDailyLimit", () => {
+    it("returns the limit as a string from simulation result", async () => {
+      (scValToNative as jest.Mock).mockReturnValue({ toString: () => "1000000" });
+      mockProvider.simulateTransaction.mockResolvedValue({
+        results: [{ retval: {} }],
+      });
+      const limit = await sdk.querySourceDailyLimit(MOCK_ADDRESS, MOCK_ASSET);
+      expect(limit).toBe("1000000");
+    });
+
+    it("returns '0' when no results", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({});
+      const limit = await sdk.querySourceDailyLimit(MOCK_ADDRESS, MOCK_ASSET);
+      expect(limit).toBe("0");
+    });
+
+    it("throws on simulation error", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({ error: "fail" });
+      await expect(sdk.querySourceDailyLimit(MOCK_ADDRESS, MOCK_ASSET)).rejects.toThrow(
+        "Failed to query source daily limit",
+      );
+    });
+
+    it("rejects a C-address as source before simulation", async () => {
+      await expect(sdk.querySourceDailyLimit(MOCK_ASSET, MOCK_ASSET)).rejects.toThrow(
+        'Invalid account address for "source"',
+      );
+      expect(mockProvider.simulateTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("queryAssetFeeCap", () => {
+    it("returns the fee cap as a number from simulation result", async () => {
+      (scValToNative as jest.Mock).mockReturnValue(50);
+      mockProvider.simulateTransaction.mockResolvedValue({
+        results: [{ retval: {} }],
+      });
+      const cap = await sdk.queryAssetFeeCap(MOCK_ASSET);
+      expect(cap).toBe(50);
+    });
+
+    it("returns 0 when no results", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({});
+      const cap = await sdk.queryAssetFeeCap(MOCK_ASSET);
+      expect(cap).toBe(0);
+    });
+
+    it("throws on simulation error", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({ error: "fail" });
+      await expect(sdk.queryAssetFeeCap(MOCK_ASSET)).rejects.toThrow(
+        "Failed to query asset fee cap",
+      );
+    });
+
+    it("rejects a G-address before simulation", async () => {
+      await expect(sdk.queryAssetFeeCap(MOCK_ADDRESS)).rejects.toThrow(
+        'Invalid contract address for "asset"',
+      );
+      expect(mockProvider.simulateTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("queryMaxWithdrawPerTx", () => {
+    it("returns the max as a string from simulation result", async () => {
+      (scValToNative as jest.Mock).mockReturnValue({ toString: () => "5000000" });
+      mockProvider.simulateTransaction.mockResolvedValue({
+        results: [{ retval: {} }],
+      });
+      const max = await sdk.queryMaxWithdrawPerTx();
+      expect(max).toBe("5000000");
+    });
+
+    it("returns '0' when no results", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({});
+      const max = await sdk.queryMaxWithdrawPerTx();
+      expect(max).toBe("0");
+    });
+
+    it("throws on simulation error", async () => {
+      mockProvider.simulateTransaction.mockResolvedValue({ error: "fail" });
+      await expect(sdk.queryMaxWithdrawPerTx()).rejects.toThrow(
+        "Failed to query max withdraw per tx",
+      );
+    });
+  });
+
   describe("estimateCost minimum balance", () => {
     const ESTIMATE_ARGS = {
       source: MOCK_ADDRESS,
@@ -2206,13 +2710,13 @@ describe("address validation", () => {
     expect(result.error).toMatch(/Invalid contract address for "asset"/);
   });
 
-  it("reclaimTokens rejects C-address as to", async () => {
+  it("reclaimTokens accepts a C-address as to", async () => {
     const result = await sdk.reclaimTokens(
       { asset: MOCK_ASSET, amount: "100", to: MOCK_ASSET },
       mockKeypair,
     );
-    expect(result.status).toBe("failed");
-    expect(result.error).toMatch(/Invalid account address for "to"/);
+    expect(result.status).toBe("pending");
+    expect(Address).toHaveBeenCalledWith(MOCK_ASSET);
   });
 
   it("setFeeCollector rejects a C-address", async () => {
@@ -2229,13 +2733,20 @@ describe("address validation", () => {
     expect(result.error).toMatch(/Invalid account address for "newAdmin"/);
   });
 
-  it("getCAddressBalance rejects a G-address as cAddress", async () => {
-    await expect(
-      sdk.getCAddressBalance(MOCK_ADDRESS, MOCK_ASSET),
-    ).rejects.toThrow(/Invalid contract address for "cAddress"/);
+  it("getCAddressBalance accepts a G-address as cAddress", async () => {
+    const provider = (rpc.Server as jest.Mock).mock.results.at(-1)?.value;
+    (scValToNative as jest.Mock).mockReturnValue({ toString: () => "500" });
+    provider.simulateTransaction.mockResolvedValue({
+      results: [{ retval: {} }],
+    });
+
+    const balance = await sdk.getCAddressBalance(MOCK_ADDRESS, MOCK_ASSET);
+
+    expect(balance).toBe("500");
+    expect(Address).toHaveBeenCalledWith(MOCK_ADDRESS);
   });
 
-  it("getCAddressBalance rejects a G-address as asset", async () => {
+  it("getCAddressBalance still rejects a G-address as asset", async () => {
     await expect(
       sdk.getCAddressBalance(MOCK_ASSET, MOCK_ADDRESS),
     ).rejects.toThrow(/Invalid contract address for "asset"/);
@@ -2369,18 +2880,18 @@ describe("Error handling - invalid inputs", () => {
     expect(mockProvider.getAccount).not.toHaveBeenCalled();
   });
 
-  it("reclaimTokens rejects invalid to address (C-address)", async () => {
+  it("reclaimTokens rejects invalid to address", async () => {
     const result = await sdk.reclaimTokens(
-      { asset: MOCK_ASSET, amount: "100", to: MOCK_ASSET },
+      { asset: MOCK_ASSET, amount: "100", to: "not-an-address" },
       mockKeypair,
     );
     expect(result.status).toBe("failed");
-    expect(result.error).toMatch(/Invalid account address for "to"/);
+    expect(result.error).toMatch(/Invalid address for "to"/);
   });
 
   it("getCAddressBalance rejects invalid cAddress", async () => {
     await expect(sdk.getCAddressBalance("invalid", MOCK_ASSET)).rejects.toThrow(
-      /Invalid contract address for "cAddress"/,
+      /Invalid address for "cAddress"/,
     );
   });
 

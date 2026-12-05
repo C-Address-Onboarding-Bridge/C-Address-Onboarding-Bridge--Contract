@@ -1,3 +1,5 @@
+#![deny(unreachable_patterns)]
+
 use crate::events::{BridgeEventType, IndexedEvent};
 use crate::AppState;
 use base64::Engine;
@@ -106,8 +108,9 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
             tracing::info!(
                 "No persisted ledger cursor - starting from ledger {} \
                  (latest={} minus lookback={}). \
-                 Set LOOKBACK_LEDGERS=0 to start from the current tip, \
-                 or use POST /api/replay to backfill older history.",
+                 Set LOOKBACK_LEDGERS=0 to start from the current tip. \
+                 POST /api/replay only re-delivers already-indexed events \
+                 and cannot backfill older history.",
                 fallback,
                 latest,
                 lookback,
@@ -120,7 +123,11 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
     // MAX_EVENTS_PER_POLL events in a single poll window are never silently
     // dropped.  We persist the ledger position after each page completes so
     // the next poll resumes exactly where we left off.
-    let mut cursor: Option<String> = None;
+    //
+    // #882 - resume from the persisted RPC cursor when one exists.  The cursor
+    // and `startLedger` are mutually exclusive in `getEvents`, so only one of
+    // them is ever sent.
+    let mut cursor: Option<String> = state.db.get_last_cursor().await?;
     let mut max_ledger = start_ledger;
 
     loop {
@@ -167,6 +174,22 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
         // #637 - surface JSON-RPC errors instead of treating them as no events.
         if let Some(err) = body.get("error") {
             let message = err.to_string();
+
+            // #882 - a persisted cursor can expire server-side.  Drop it and
+            // let the next poll fall back to `startLedger`.
+            if cursor.is_some()
+                && (message.contains("cursor")
+                    || message.contains("Cursor")
+                    || message.contains("expired"))
+            {
+                tracing::warn!(
+                    "Persisted RPC cursor is no longer valid ({}). \
+                     Clearing it and falling back to startLedger.",
+                    message
+                );
+                state.db.clear_last_cursor().await?;
+                return Ok(());
+            }
 
             // #636 - recover to the latest ledger tip when the requested
             // start ledger is outside the RPC's retention window.  Only the
@@ -253,6 +276,12 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
             state.db.set_last_ledger(max_ledger).await?;
         }
 
+        // #882 - persist the RPC cursor alongside the ledger so the next poll
+        // resumes from the exact position instead of re-scanning the ledger.
+        if let Some(ref c) = next_cursor {
+            state.db.set_last_cursor(c).await?;
+        }
+
         // #850 - break when the page wasn't full (no more events to page
         // through) or when the RPC didn't provide a cursor for the next page.
         if events.len() < MAX_EVENTS_PER_POLL {
@@ -283,9 +312,8 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Build an [`IndexedEvent`] from a raw `getEvents` entry.
 ///
-/// `event_index` is the position of this event within its transaction and is
-/// folded into the SHA-256 id so two events in the same transaction cannot
-/// produce the same id.
+/// The id is `sha256(rpc_event_id)` (#885). `event_index` is only used as a
+/// fallback when the raw event carries no RPC `id` (older fixtures).
 fn parse_contract_event(
     raw: &serde_json::Value,
     contract_id: &str,
@@ -343,6 +371,9 @@ fn parse_contract_event(
     //   FeeCollector*Proposed/...  -> (from, to)
     //   CommitFund / BatchTransferFailed / remaining admin/config events
     //                              -> (source, target)
+    //
+    // The generic arm must stay last: any arm after it would be unreachable
+    // (see #891).
     match &event_type {
         BridgeEventType::SwapAndFunded => {
             insert_topic_str(&mut data, &decoded_topics, 1, "source_asset");
@@ -363,63 +394,69 @@ fn parse_contract_event(
         }
         // ("FeesWithdrawn", fee_collector) - asset carried in value, not topics
         BridgeEventType::FeesWithdrawn => {
-            if let Some(collector) = decoded_topics.get(1).and_then(|t| t.as_str()) {
-                data.insert(
-                    "fee_collector".to_string(),
-                    serde_json::Value::String(collector.to_string()),
-                );
-            }
+            insert_topic_str(&mut data, &decoded_topics, 1, "fee_collector");
         }
         // ("AdminProposed", admin, new_admin) / ("AdminTransferred", old_admin, pending)
-        BridgeEventType::AdminProposed | BridgeEventType::AdminTransferred => {
-            if let Some(from) = decoded_topics.get(1).and_then(|t| t.as_str()) {
-                data.insert(
-                    "from".to_string(),
-                    serde_json::Value::String(from.to_string()),
-                );
-            }
-            if let Some(to) = decoded_topics.get(2).and_then(|t| t.as_str()) {
-                data.insert("to".to_string(), serde_json::Value::String(to.to_string()));
-            }
+        // ("AdminChanged", old_admin, new_admin) - one-step set_admin path
+        BridgeEventType::AdminProposed
+        | BridgeEventType::AdminTransferred
+        | BridgeEventType::AdminChanged => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "from");
+            insert_topic_str(&mut data, &decoded_topics, 2, "to");
         }
         // ("FeeCollectorTransferProposed", admin, new_collector) /
-        // ("FeeCollectorTransferred", old, pending)
+        // ("FeeCollectorTransferred", old, pending) /
+        // ("FeeCollectorChanged", old_collector, new_collector)
         BridgeEventType::FeeCollectorTransferProposed
-        | BridgeEventType::FeeCollectorTransferred => {
-            if let Some(from) = decoded_topics.get(1).and_then(|t| t.as_str()) {
-                data.insert(
-                    "from".to_string(),
-                    serde_json::Value::String(from.to_string()),
-                );
-            }
-            if let Some(to) = decoded_topics.get(2).and_then(|t| t.as_str()) {
-                data.insert("to".to_string(), serde_json::Value::String(to.to_string()));
-            }
+        | BridgeEventType::FeeCollectorTransferred
+        | BridgeEventType::FeeCollectorChanged => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "from");
+            insert_topic_str(&mut data, &decoded_topics, 2, "to");
         }
+        // ("MetaSignerRegistered", source) / ("MetaSignerUnregistered", source)
+        BridgeEventType::MetaSignerRegistered | BridgeEventType::MetaSignerUnregistered => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "source");
+        }
+        // ("RelayerAdded",) - admin and pubkey carried in value, not topics
+        BridgeEventType::RelayerAdded => {}
+        // ("AdminTransferCancelled",) / ("FeeCollectorTransferCancelled",) /
+        // ("FeeTiersSet", admin) / ("LoyaltyTokenSet", admin) - admin in topics[1]
+        BridgeEventType::AdminTransferCancelled
+        | BridgeEventType::FeeCollectorTransferCancelled
+        | BridgeEventType::FeeTiersSet
+        | BridgeEventType::LoyaltyTokenSet => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "admin");
+        }
+        // ("CommitmentCancelled",) - commitment_id and source carried in value
+        BridgeEventType::CommitmentCancelled => {}
+        // CommitFund, BatchTransferFailed, and the remaining admin/config
+        // events all publish (name, source, target).
         _ => {
-            // CommitFund, BatchTransferFailed, and the remaining admin/config
-            // events all publish (name, source, target).
             insert_topic_str(&mut data, &decoded_topics, 1, "source");
             insert_topic_str(&mut data, &decoded_topics, 2, "target");
         }
     }
 
-    // #634 - Deterministic ID: sha256(ledger || tx_hash || event_type ||
-    // first_topic || event_index) encoded as a 64-char hex string.
+    // #885 - Deterministic ID derived from the Soroban RPC event id.
     //
-    // Using SHA-256 (rather than std::hash::DefaultHasher, whose output is
-    // explicitly NOT stable across Rust releases) ensures:
-    //   1. The id never changes when the toolchain is upgraded.
-    //   2. The id space is large enough (256 bits) to avoid collisions.
-    //   3. Re-indexing the same on-chain event always produces the same id,
-    //      so `INSERT OR IGNORE` remains the sole deduplication mechanism.
+    // The RPC `id` is unique per event across the whole chain, so it is
+    // stable across pages, polls and re-index runs. The previous scheme
+    // folded a per-page event counter into the hash, which reset on every
+    // page and made two events of the same transaction collide when a batch
+    // spanned pages. `event_index` is only used as a fallback for fixtures
+    // that predate the RPC `id` field.
     let id = {
         let mut hasher = Sha256::new();
-        hasher.update(ledger.to_le_bytes());
-        hasher.update(tx_hash.as_bytes());
-        hasher.update(event_type.as_str().as_bytes());
-        hasher.update(first_topic.as_bytes());
-        hasher.update(event_index.to_le_bytes());
+        match raw.get("id").and_then(|v| v.as_str()) {
+            Some(rpc_id) => hasher.update(rpc_id.as_bytes()),
+            None => {
+                hasher.update(ledger.to_le_bytes());
+                hasher.update(tx_hash.as_bytes());
+                hasher.update(event_type.as_str().as_bytes());
+                hasher.update(first_topic.as_bytes());
+                hasher.update(event_index.to_le_bytes());
+            }
+        }
         hex::encode(hasher.finalize())
     };
 
@@ -494,15 +531,73 @@ fn decode_scval(bytes: &[u8]) -> Result<serde_json::Value, &'static str> {
         }
         18 => {
             let address_kind = read_u32(bytes, &mut cursor)?;
-            let address = read_bytes(bytes, &mut cursor, 32)?;
-            Ok(serde_json::Value::String(format!(
-                "scaddress:{}:{}",
-                address_kind,
-                hex::encode(address)
-            )))
+            match address_kind {
+                // SC_ADDRESS_TYPE_ACCOUNT: the PublicKey union follows, whose
+                // first field is the PUBLIC_KEY_TYPE_ED25519 discriminant.
+                0 => {
+                    let key_type = read_u32(bytes, &mut cursor)?;
+                    if key_type != 0 {
+                        return Err("unsupported PublicKey type");
+                    }
+                    let key = read_bytes(bytes, &mut cursor, 32)?;
+                    Ok(serde_json::Value::String(encode_strkey(6 << 3, key)))
+                }
+                // SC_ADDRESS_TYPE_CONTRACT: raw 32-byte contract id.
+                1 => {
+                    let key = read_bytes(bytes, &mut cursor, 32)?;
+                    Ok(serde_json::Value::String(encode_strkey(2 << 3, key)))
+                }
+                _ => Err("unsupported ScAddress type"),
+            }
         }
         _ => Err("unsupported ScVal type"),
     }
+}
+
+/// Encode a 32-byte key as a Stellar strkey: version byte + payload + CRC16
+/// XModem (little-endian), RFC 4648 base32 without padding. Version bytes are
+/// `6 << 3` for ed25519 public keys (G...) and `2 << 3` for contracts (C...).
+fn encode_strkey(version_byte: u8, payload: &[u8]) -> String {
+    let mut data = Vec::with_capacity(1 + payload.len() + 2);
+    data.push(version_byte);
+    data.extend_from_slice(payload);
+    let checksum = crc16_xmodem(&data);
+    data.extend_from_slice(&checksum.to_le_bytes());
+    base32_encode(&data)
+}
+
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for byte in data {
+        crc ^= (*byte as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for byte in data {
+        buffer = (buffer << 8) | *byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(ALPHABET[((buffer >> bits) & 0x1f) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(ALPHABET[((buffer << (5 - bits)) & 0x1f) as usize] as char);
+    }
+    out
 }
 
 fn read_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, &'static str> {
@@ -945,6 +1040,29 @@ mod tests {
         assert_eq!(event.data["target"].as_str(), Some("CTGT"));
     }
 
+    /// #891: FeesWithdrawn must not fall through to the generic arm, which
+    /// would mislabel the fee collector as `source`.
+    #[test]
+    fn test_fees_withdrawn_does_not_populate_source() {
+        let raw = raw_event(serde_json::json!(["FeesWithdrawn", "GCOLLECTOR"]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert!(
+            event.data["source"].is_null(),
+            "FeesWithdrawn must not label topics[1] as source"
+        );
+    }
+
+    /// #891: role-change events must not fall through to the generic arm.
+    #[test]
+    fn test_role_change_events_do_not_populate_source() {
+        let raw = raw_event(serde_json::json!(["AdminProposed", "GADMIN", "GNEWADMIN"]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert!(
+            event.data["source"].is_null(),
+            "AdminProposed must not label topics[1] as source"
+        );
+    }
+
     /// Deterministic ID: different tx_hash -> different id.
     #[test]
     fn test_parse_deterministic_id_different_tx_hash_different_id() {
@@ -963,6 +1081,175 @@ mod tests {
         let id1 = parse_contract_event(&raw1, "C1", 0).unwrap().id;
         let id2 = parse_contract_event(&raw2, "C1", 0).unwrap().id;
         assert_ne!(id1, id2, "different tx_hash must produce different IDs");
+    }
+
+    /// #885: a 150-event batch from a single transaction split over two pages
+    /// must store 150 rows. The per-page counter used to reset, so the second
+    /// page's events collided with the first page's ids.
+    #[tokio::test]
+    async fn test_poll_once_single_tx_batch_across_pages_stores_all_events() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        fn make_event_json(ledger: i64, rpc_id: &str) -> serde_json::Value {
+            serde_json::json!({
+                "id": rpc_id,
+                "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
+                "ledger": ledger,
+                "txHash": "same-tx-hash",
+                "createdAt": "2024-06-01T12:00:00Z",
+                "value": null,
+            })
+        }
+
+        let page1_events: Vec<_> = (0..MAX_EVENTS_PER_POLL)
+            .map(|i| make_event_json(100, &format!("rpc-batch-{}", i)))
+            .collect();
+        let page2_events: Vec<_> = (MAX_EVENTS_PER_POLL..150)
+            .map(|i| make_event_json(100, &format!("rpc-batch-{}", i)))
+            .collect();
+
+        let page1_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "events": page1_events, "cursor": "cursor-page-2", "latestLedger": 300 }
+        });
+        let page2_response = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "events": page2_events, "cursor": "cursor-page-3", "latestLedger": 300 }
+        });
+
+        let request_count = Arc::new(AtomicU32::new(0));
+        let request_count_clone = Arc::clone(&request_count);
+
+        let mock_router = axum::Router::new().route(
+            "/",
+            post(move || {
+                let count = request_count_clone.fetch_add(1, Ordering::SeqCst);
+                let response = if count == 0 {
+                    page1_response.clone()
+                } else {
+                    page2_response.clone()
+                };
+                async move { axum::Json(response) }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let db = crate::db::Database::new("sqlite::memory:").await;
+        db.migrate().await;
+        db.set_last_ledger(99).await.unwrap();
+
+        let state = crate::AppState {
+            db: db.clone(),
+            rpc_url: format!("http://{}", addr),
+            contract_id: "C_TEST".to_string(),
+            rpc_client: reqwest::Client::new(),
+            webhook_client: reqwest::Client::new(),
+            api_key_hash: String::new(),
+            lookback_ledgers: 720,
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), poll_once(&state))
+            .await
+            .expect("poll_once must terminate")
+            .expect("poll_once must succeed");
+
+        let events = db.list_events(1000, 0).await.expect("list events");
+        assert_eq!(
+            events.len(),
+            150,
+            "all 150 events of the single-tx batch must be stored"
+        );
+    }
+
+    /// #885: the id is derived from the RPC event id, so the same event keeps
+    /// its id regardless of its position within a page.
+    #[test]
+    fn test_parse_id_derives_from_rpc_event_id() {
+        let raw = serde_json::json!({
+            "id": "0000000123-0000000001",
+            "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
+            "ledger": 10,
+            "txHash": "cafebabe00000000",
+            "createdAt": "2024-06-01T12:00:00Z",
+        });
+        let id_at_0 = parse_contract_event(&raw, "C1", 0).unwrap().id;
+        let id_at_7 = parse_contract_event(&raw, "C1", 7).unwrap().id;
+        assert_eq!(id_at_0, id_at_7, "id must not depend on the page counter");
+
+        let expected = {
+            let mut hasher = Sha256::new();
+            hasher.update(b"0000000123-0000000001");
+            hex::encode(hasher.finalize())
+        };
+        assert_eq!(id_at_0, expected, "id must be sha256(rpc event id)");
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #879 - ScAddress decoding to Stellar strkeys
+    // -----------------------------------------------------------------------
+
+    /// Build the XDR bytes of `ScVal::Address` for the given address type and
+    /// 32-byte key, as returned by Soroban RPC (base64 of these bytes).
+    fn scval_address(address_type: u32, key: [u8; 32]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&18u32.to_be_bytes()); // ScVal::Address
+        bytes.extend_from_slice(&address_type.to_be_bytes());
+        if address_type == 0 {
+            bytes.extend_from_slice(&0u32.to_be_bytes()); // PUBLIC_KEY_TYPE_ED25519
+        }
+        bytes.extend_from_slice(&key);
+        bytes
+    }
+
+    /// Account addresses must skip the PublicKey discriminant and encode as a
+    /// G... strkey (version byte 6 << 3, CRC16-XModem, base32).
+    #[test]
+    fn test_decode_scval_account_address_encodes_g_strkey() {
+        let bytes = scval_address(0, [1u8; 32]);
+        let decoded = decode_scval(&bytes).expect("must decode account address");
+        let strkey = decoded.as_str().expect("must be a string");
+        assert!(strkey.starts_with('G'), "account strkey must start with G");
+        assert_eq!(strkey.len(), 56, "strkey must be 56 chars");
+        assert_eq!(
+            strkey,
+            encode_strkey(6 << 3, &[1u8; 32]),
+            "must use the ed25519 public key version byte"
+        );
+    }
+
+    /// Contract addresses encode as a C... strkey (version byte 2 << 3).
+    #[test]
+    fn test_decode_scval_contract_address_encodes_c_strkey() {
+        let bytes = scval_address(1, [2u8; 32]);
+        let decoded = decode_scval(&bytes).expect("must decode contract address");
+        let strkey = decoded.as_str().expect("must be a string");
+        assert!(strkey.starts_with('C'), "contract strkey must start with C");
+        assert_eq!(strkey.len(), 56, "strkey must be 56 chars");
+        assert_eq!(strkey, encode_strkey(2 << 3, &[2u8; 32]));
+    }
+
+    /// A target_filter must match the decoded strkey of a real XDR topic.
+    #[test]
+    fn test_target_filter_matches_decoded_strkey() {
+        let target = encode_strkey(2 << 3, &[3u8; 32]);
+        let encoded = base64::engine::general_purpose::STANDARD
+            .encode(scval_address(1, [3u8; 32]));
+        let raw = raw_event(serde_json::json!([
+            "CAddressFunded",
+            "CASSETADDR",
+            "GSOURCEADDR",
+            encoded
+        ]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert_eq!(event.data["target"].as_str(), Some(target.as_str()));
     }
 
     // -----------------------------------------------------------------------
@@ -1070,8 +1357,9 @@ mod tests {
         use axum::routing::post;
         use std::sync::atomic::{AtomicU32, Ordering};
 
-        fn make_event_json(ledger: i64, tx_hash: &str) -> serde_json::Value {
+        fn make_event_json(ledger: i64, tx_hash: &str, rpc_id: &str) -> serde_json::Value {
             serde_json::json!({
+                "id": rpc_id,
                 "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
                 "ledger": ledger,
                 "txHash": tx_hash,
@@ -1082,11 +1370,11 @@ mod tests {
 
         // Page 1: MAX_EVENTS_PER_POLL events (full page).
         let page1_events: Vec<_> = (0..MAX_EVENTS_PER_POLL)
-            .map(|i| make_event_json(100 + i as i64, &format!("tx-p1-{}", i)))
+            .map(|i| make_event_json(100 + i as i64, &format!("tx-p1-{}", i), &format!("rpc-p1-{}", i)))
             .collect();
         // Page 2: 50 events (partial page -> must break).
         let page2_events: Vec<_> = (0..50)
-            .map(|i| make_event_json(200 + i as i64, &format!("tx-p2-{}", i)))
+            .map(|i| make_event_json(200 + i as i64, &format!("tx-p2-{}", i), &format!("rpc-p2-{}", i)))
             .collect();
 
         let page1_response = serde_json::json!({
@@ -1181,6 +1469,128 @@ mod tests {
             last_ledger,
             Some(249),
             "cursor must advance to the last event's ledger (200 + 49)"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #882 - startLedger and pagination.cursor are mutually exclusive
+    // -----------------------------------------------------------------------
+
+    /// Mock RPC that rejects any `getEvents` request carrying both
+    /// `startLedger` and `pagination.cursor`, and serves 250 events over three
+    /// pages. All 250 events must be stored and the RPC cursor persisted.
+    #[tokio::test]
+    async fn test_poll_once_never_sends_start_ledger_with_cursor() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        fn make_event_json(ledger: i64, tx_hash: &str) -> serde_json::Value {
+            serde_json::json!({
+                "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
+                "ledger": ledger,
+                "txHash": tx_hash,
+                "createdAt": "2024-06-01T12:00:00Z",
+                "value": null,
+            })
+        }
+
+        let page1: Vec<_> = (0..MAX_EVENTS_PER_POLL)
+            .map(|i| make_event_json(100 + i as i64, &format!("tx-p1-{}", i)))
+            .collect();
+        let page2: Vec<_> = (0..MAX_EVENTS_PER_POLL)
+            .map(|i| make_event_json(200 + i as i64, &format!("tx-p2-{}", i)))
+            .collect();
+        let page3: Vec<_> = (0..50)
+            .map(|i| make_event_json(300 + i as i64, &format!("tx-p3-{}", i)))
+            .collect();
+
+        let responses = vec![
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": { "events": page1, "cursor": "cursor-page-2", "latestLedger": 400 }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": { "events": page2, "cursor": "cursor-page-3", "latestLedger": 400 }
+            }),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "result": { "events": page3, "cursor": "cursor-page-4", "latestLedger": 400 }
+            }),
+        ];
+
+        let request_count = Arc::new(AtomicU32::new(0));
+        let request_count_clone = Arc::clone(&request_count);
+
+        let mock_router = axum::Router::new().route(
+            "/",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let count = request_count_clone.fetch_add(1, Ordering::SeqCst);
+                let params = body.get("params").cloned().unwrap_or_default();
+                let has_start = params.get("startLedger").is_some();
+                let has_cursor = params
+                    .get("pagination")
+                    .and_then(|p| p.get("cursor"))
+                    .is_some();
+                let response = if has_start && has_cursor {
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 1,
+                        "error": { "code": -32602, "message": "startLedger and cursor are mutually exclusive" }
+                    })
+                } else {
+                    responses
+                        .get(count as usize)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "result": { "events": [], "cursor": "cursor-unused", "latestLedger": 400 }
+                            })
+                        })
+                };
+                async move { axum::Json(response) }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, mock_router).await.unwrap();
+        });
+
+        let db = crate::db::Database::new("sqlite::memory:").await;
+        db.migrate().await;
+        // Seed a ledger cursor so poll_once does NOT call fetch_latest_ledger.
+        db.set_last_ledger(99).await.unwrap();
+
+        let state = crate::AppState {
+            db: db.clone(),
+            rpc_url: format!("http://{}", addr),
+            contract_id: "C_TEST".to_string(),
+            rpc_client: reqwest::Client::new(),
+            webhook_client: reqwest::Client::new(),
+            api_key_hash: String::new(),
+            lookback_ledgers: 720,
+        };
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), poll_once(&state))
+            .await
+            .expect("poll_once must terminate")
+            .expect("poll_once must succeed");
+
+        assert_eq!(
+            request_count.load(Ordering::SeqCst),
+            3,
+            "exactly three getEvents calls must be made (one per page)"
+        );
+
+        let events = db.list_events(1000, 0).await.expect("list events");
+        assert_eq!(events.len(), 250, "all 250 events must be stored");
+
+        assert_eq!(
+            db.get_last_cursor().await.expect("get_last_cursor"),
+            Some("cursor-page-4".to_string()),
+            "the RPC cursor must be persisted for the next poll"
         );
     }
 }

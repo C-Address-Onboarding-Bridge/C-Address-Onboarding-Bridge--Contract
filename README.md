@@ -63,6 +63,8 @@ graph TD
 | Fees and limits | `withdraw_fees` | Withdraw accrued fees to the fee collector |
 | Fees and limits | `set_max_withdraw_per_tx` | Configure the maximum fee withdrawal per transaction |
 | Fees and limits | `query_max_withdraw_per_tx` | Read the maximum fee withdrawal per transaction |
+| Fees and limits | `set_max_withdraw_per_window` | Configure the maximum fee withdrawal per asset over a rolling 24h window |
+| Fees and limits | `query_max_withdraw_per_window` | Read the rolling 24h fee withdrawal cap |
 | Fees and limits | `query_fee_bps` | Read the global fee rate |
 | Fees and limits | `query_calculate_fee` | Calculate net amount and fee for a gross amount |
 | Fees and limits | `query_accrued_fees` | Read accrued fees for an asset |
@@ -307,6 +309,24 @@ endpoints are public; subscription creation/deletion and event replay require
 `Authorization: Bearer <API_KEY>`. CORS accepts requests from any origin, but
 does not replace API-key authentication.
 
+##### Webhook signature verification
+
+`POST /api/subscriptions` returns the subscription together with its signing
+`secret` (the only time it is returned; `GET /api/subscriptions` never includes
+it). `POST /api/subscriptions/:id/rotate-secret` (API-key protected) replaces
+the secret and returns the new one once.
+
+Every delivery carries:
+
+- `X-Webhook-Timestamp` — Unix seconds, as a string.
+- `X-Webhook-Signature` — `sha256=` + lowercase hex of
+  `HMAC_SHA256(secret, timestamp + "." + raw_request_body)`.
+
+Receivers must compute the HMAC over the **raw** body bytes (before JSON
+parsing), compare it in constant time, and reject deliveries whose timestamp
+is outside a small tolerance window (5 minutes is recommended) to prevent
+replay.
+
 #### Relayer (`relayer/`)
 
 A TypeScript, multi-signature cross-chain relay service that lets a user
@@ -328,7 +348,10 @@ its payout liquidity with `fund_crosschain_reserve`. Cross-chain payouts draw
 only from that reserve; their calculated fees are not credited as accrued fees
 because the payout call does not receive tokens. Use `query_crosschain_reserve`
 to monitor available liquidity and `withdraw_crosschain_reserve` to withdraw
-unused reserve funds.
+unused reserve funds. Both reserve calls accept an optional replay `nonce`
+(consumed after admin auth) and `fund_crosschain_reserve` is rejected once the
+contract is deactivated, while `withdraw_crosschain_reserve` stays available
+for recovery.
 
 ### SDK (`sdk/`)
 
@@ -353,21 +376,17 @@ cargo test -p onboarding-bridge --features testutils
 
 #### Recently added coverage
 
-`accept_fee_collector`, `cancel_upgrade`, `extend_commitment_ttl`, and
-`extend_relayer_ttl` previously had no tests anywhere in the suite. Coverage
-for each now lives in `contracts/onboarding-bridge/src/tests.rs`:
+Coverage for the TTL-extension and upgrade-cancellation entry points lives in
+`contracts/onboarding-bridge/src/tests.rs`:
 
 | Function | Success path | Failure modes covered | Boundary covered |
 |---|---|---|---|
-| `accept_fee_collector` | Pending handoff is accepted, fee collector updates | `NotInitialized`, no pending handoff, missing authorization | — |
-| `cancel_upgrade` | Pending upgrade is cancelled, `execute_upgrade` then errors `UpgradeNotScheduled` | `NotInitialized`, `UpgradeNotScheduled`, `DuplicateNonce`, missing admin authorization | Cancelling twice in a row |
-| `extend_commitment_ttl` | Persistent-storage TTL is verifiably extended | `NotInitialized`, `CommitmentNotFound`, missing admin authorization | Requested TTL above `MAX_ALLOWED_TTL` is capped |
-| `extend_relayer_ttl` | Persistent-storage TTL is verifiably extended | `NotInitialized`, `NotRelayer`, missing admin authorization | Requested TTL above `MAX_ALLOWED_TTL` is capped |
+| `extend_commitment_ttl` | Persistent-storage TTL is verifiably extended and `CommitmentTtlExtended` is emitted | `NotInitialized`, `CommitmentNotFound` | Requested TTL above `MAX_ALLOWED_TTL` is capped |
+| `extend_relayer_ttl` | Persistent-storage TTL is verifiably extended and `RelayerTtlExtended` is emitted | `NotInitialized`, `NotRelayer` | Requested TTL above `MAX_ALLOWED_TTL` is capped |
+| `cancel_upgrade` | Pending upgrade is cancelled, `execute_upgrade` then errors `UpgradeNotScheduled` | `NotInitialized`, `UpgradeNotScheduled`, `DuplicateNonce` | Cancelling twice in a row |
+| `try_accept_fee_collector` | — | `NotInitialized`, no pending handoff, wrong signer rejected | — |
 
-Each test set fails if its target function's body is removed. The
-`onboarding-bridge` test target has 19 pre-existing compile errors unrelated
-to this work (soroban-sdk API drift and stale call signatures); these tests
-will run once that separate blocker is resolved.
+Each test set fails if its target function's body is removed.
 
 ### Deploy to Testnet
 
@@ -473,34 +492,33 @@ stellar contract install \
 
 This prints a `wasm_hash` — save it, you'll need it for instantiation and future upgrades.
 
-#### 3. Create a Contract Instance
+#### 3. Create and Initialize a Contract Instance
+
+The contract has a `__constructor`, so the instance is created and initialized
+atomically. Pass the constructor arguments in the order
+`admin, fee_collector, fee_bps, nonce, wasm_hash`:
 
 ```bash
 stellar contract deploy \
   --network mainnet \
   --source admin-keypair \
-  --wasm-hash <WASM_HASH_FROM_STEP_2>
-```
-
-This prints the contract's C-address. Save it as `CONTRACT_ID`.
-
-#### 4. Initialize the Contract
-
-```bash
-stellar contract invoke \
-  --network mainnet \
-  --source admin-keypair \
-  --id <CONTRACT_ID> \
-  -- initialize \
+  --wasm-hash <WASM_HASH_FROM_STEP_2> \
+  -- \
   --admin <ADMIN_G_ADDRESS> \
   --fee_collector <FEE_COLLECTOR_G_ADDRESS> \
-  --fee_bps 50
+  --fee_bps 50 \
+  --nonce null \
+  --wasm_hash <WASM_HASH_FROM_STEP_2>
 ```
 
 - `fee_bps`: fee in basis points (50 = 0.5%). Max allowed is 1000 (10%).
-- This can only be called once. The contract will reject a second `initialize` call.
+- `nonce`: optional sequential nonce for the admin; pass `null` to skip nonce enforcement.
+- `wasm_hash`: the hash from step 2, recorded as the `old_hash` of the first upgrade event.
 
-Alternatively, use the deploy script which handles steps 2–4 in one command:
+This prints the contract's C-address. Save it as `CONTRACT_ID`. No separate
+`initialize` call is needed — the constructor runs once, during deployment.
+
+Alternatively, use the deploy script which handles steps 2–3 in one command:
 
 ```bash
 # deploy-config.json (production)
@@ -548,9 +566,9 @@ console.log('Verified. Fee collector:', feeCollector);
 Subscribe to on-chain contract events to track all bridge activity:
 
 ```ts
-import { SorobanRpc, xdr, scValToNative } from '@stellar/stellar-sdk';
+import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 
-const server = new SorobanRpc.Server(process.env.RPC_URL!);
+const server = new rpc.Server(process.env.RPC_URL!);
 
 async function pollEvents(contractId: string, cursor = 'now') {
   const { events } = await server.getEvents({
@@ -874,9 +892,9 @@ if (!target) {
 ### Event Listening
 
 ```ts
-import { SorobanRpc, scValToNative } from '@stellar/stellar-sdk';
+import { rpc, scValToNative } from '@stellar/stellar-sdk';
 
-const server = new SorobanRpc.Server(process.env.RPC_URL!);
+const server = new rpc.Server(process.env.RPC_URL!);
 
 const { events } = await server.getEvents({
   startLedger: latestLedger,
@@ -901,7 +919,7 @@ for (const event of events) {
 ### Best Practices
 
 - **Amount precision**: all amounts are in the token's smallest unit. USDC uses 7 decimal places, so `1 USDC = 10_000_000`.
-- **Transaction confirmation**: `fundCAddress` returns `status: 'pending'` on submission. Poll `SorobanRpc.Server.getTransaction(hash)` to confirm finality before showing success to users.
+- **Transaction confirmation**: `fundCAddress` returns `status: 'pending'` on submission. Poll `rpc.Server.getTransaction(hash)` to confirm finality before showing success to users.
 - **Keypairs**: never instantiate keypairs from hardcoded secrets. Load from environment variables or a secrets manager at runtime.
 - **Network passphrase**: always use `Networks.PUBLIC` for mainnet and `Networks.TESTNET` for testnet. Mismatches cause immediate transaction rejection.
 - **RPC retries**: wrap SDK calls in retry logic for transient network failures. The SDK does not retry automatically.

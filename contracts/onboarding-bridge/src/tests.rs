@@ -86,6 +86,24 @@ fn test_initialize() {
 }
 
 #[test]
+fn test_constructor_initializes() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let wasm_hash = BytesN::from_array(&env, &[7u8; 32]);
+    let bridge_id = env.register(
+        OnboardingBridge,
+        (&admin, &fee_collector, 50u32, None::<u64>, wasm_hash),
+    );
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    assert!(bridge.query_is_initialized());
+    assert_eq!(bridge.query_admin(), admin);
+    assert_eq!(bridge.query_fee_bps(), 50u32);
+    assert_eq!(bridge.query_fee_collector(), fee_collector);
+}
+
+#[test]
 fn test_initialize_twice() {
     let env = Env::default();
     let (admin, _user, fee_collector) = create_test_users(&env);
@@ -149,6 +167,7 @@ fn test_fund_without_initialize() {
 
     let b2_id = env.register(OnboardingBridge, ());
     let b2 = crate::OnboardingBridgeClient::new(&env, &b2_id);
+    // Registered without constructor args, so the instance stays uninitialised.
     let target = Address::generate(&env);
     assert_eq!(
         b2.try_fund_c_address(&user, &target, &token_id, &100i128, &None, &None),
@@ -180,6 +199,54 @@ fn test_batch_fund_c_addresses() {
     assert_eq!(check_balance(&env, &token_id, &target2), 495i128);
     assert_eq!(check_balance(&env, &token_id, &fee_collector), 0i128);
     assert_eq!(check_balance(&env, &token_id, &bridge_id), 15i128);
+}
+
+#[test]
+fn test_batch_fund_c_address_rejects_oversized_batch() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &0u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    // MAX_BATCH_SIZE is 100 — one more than that must be rejected.
+    let mut targets: Vec<Address> = Vec::new(&env);
+    let mut amounts: Vec<i128> = Vec::new(&env);
+    for _ in 0..101 {
+        targets.push_back(Address::generate(&env));
+        amounts.push_back(1i128);
+    }
+    assert_eq!(
+        bridge.try_batch_fund_c_address(&user, &targets, &amounts, &token_id, &None, &None),
+        Err(Ok(BridgeError::BatchTooLarge))
+    );
+}
+
+#[test]
+fn test_set_fee_tiers_rejects_too_many_tiers() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    // MAX_FEE_TIERS is 50 — one more than that must be rejected.
+    let mut tiers: Vec<FeeTier> = Vec::new(&env);
+    for i in 0..51i128 {
+        tiers.push_back(FeeTier {
+            min_volume: i * 1000,
+            max_volume: i * 1000 + 999,
+            fee_bps: 50u32,
+        });
+    }
+    assert_eq!(
+        bridge.try_set_fee_tiers(&tiers, &None),
+        Err(Ok(BridgeError::TooManyFeeTiers))
+    );
 }
 
 #[test]
@@ -527,7 +594,85 @@ fn test_set_source_daily_limit_paused() {
     );
 }
 
-#[ignore = "TODO(next-bounty): exercises a contract entry point that is still a todo!() stub; un-ignore once it is implemented"]
+#[test]
+fn test_loyalty_reward_is_proportional_and_excludes_self_funding() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+    // 1% of the bridged amount, no minimum qualifying amount.
+    bridge.set_loyalty_token(&token_id, &100u32, &0i128, &None);
+    assert_eq!(
+        bridge.query_loyalty_token(),
+        (token_id.clone(), 100u32, 0i128)
+    );
+
+    // Seed the contract's loyalty reserve.
+    mint_tokens(&env, &token_id, &bridge_id, 1_000_000i128);
+    mint_tokens(&env, &token_id, &user, 1_000_000i128);
+
+    // 1-stroop self-funding loop earns nothing.
+    for _ in 0..10 {
+        bridge.fund_c_address(&user, &user, &token_id, &1i128, &None, &None);
+    }
+    assert_eq!(check_balance(&env, &token_id, &user), 1_000_000i128);
+
+    // Proportional reward: 500 bridged, 1% fee -> 495 net -> 4 loyalty tokens.
+    let target = Address::generate(&env);
+    bridge.fund_c_address(&user, &target, &token_id, &500i128, &None, &None);
+    assert_eq!(check_balance(&env, &token_id, &user), 1_000_000i128 - 500 + 4);
+}
+
+#[test]
+fn test_loyalty_reward_respects_min_qualifying_amount() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+    bridge.set_loyalty_token(&token_id, &100u32, &1_000i128, &None);
+
+    mint_tokens(&env, &token_id, &bridge_id, 1_000_000i128);
+    mint_tokens(&env, &token_id, &user, 1_000_000i128);
+
+    let target = Address::generate(&env);
+    bridge.fund_c_address(&user, &target, &token_id, &500i128, &None, &None);
+    assert_eq!(check_balance(&env, &token_id, &user), 1_000_000i128 - 500);
+
+    bridge.fund_c_address(&user, &target, &token_id, &2_000i128, &None, &None);
+    // 2_000 bridged, 1% fee -> 1_980 net -> 19 loyalty tokens.
+    assert_eq!(
+        check_balance(&env, &token_id, &user),
+        1_000_000i128 - 500 - 2_000 + 19
+    );
+}
+
+#[test]
+fn test_set_loyalty_token_rejects_invalid_config() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    assert_eq!(
+        bridge.try_set_loyalty_token(&token_id, &10_001u32, &0i128, &None),
+        Err(Ok(BridgeError::InvalidFeeBps))
+    );
+    assert_eq!(
+        bridge.try_set_loyalty_token(&token_id, &10u32, &-1i128, &None),
+        Err(Ok(BridgeError::InvalidAmount))
+    );
+}
+
 #[test]
 fn test_set_loyalty_token_paused() {
     let env = Env::default();
@@ -539,7 +684,7 @@ fn test_set_loyalty_token_paused() {
     bridge.initialize(&admin, &fee_collector, &50u32, &None);
     bridge.pause(&None);
     assert_eq!(
-        bridge.try_set_loyalty_token(&token_id, &10i128, &None),
+        bridge.try_set_loyalty_token(&token_id, &10u32, &0i128, &None),
         Err(Ok(BridgeError::ContractPaused))
     );
 }
@@ -576,7 +721,7 @@ fn test_add_relayer_paused() {
 
     bridge.initialize(&admin, &fee_collector, &50u32, &None);
     bridge.pause(&None);
-    let pubkey = BytesN::from_array(&env, &[7u8; 32]);
+    let pubkey = BytesN::from_array(&env, &SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes());
     bridge.add_relayer(&pubkey, &None);
     assert!(bridge.query_is_relayer(&pubkey));
 }
@@ -589,8 +734,8 @@ fn test_add_relayer_nonce_replay_rejected() {
     let bridge = create_bridge_client(&env, &bridge_id);
 
     bridge.initialize(&admin, &fee_collector, &50u32, &None);
-    let first = BytesN::from_array(&env, &[7u8; 32]);
-    let second = BytesN::from_array(&env, &[8u8; 32]);
+    let first = BytesN::from_array(&env, &SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes());
+    let second = BytesN::from_array(&env, &SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes());
     bridge.add_relayer(&first, &Some(0u64));
     assert_eq!(
         bridge.try_add_relayer(&second, &Some(0u64)),
@@ -606,15 +751,15 @@ fn test_admin_mutators_reject_replayed_nonces() {
     let bridge = create_bridge_client(&env, &bridge_id);
 
     bridge.initialize(&admin, &fee_collector, &50u32, &None);
-    let first_relayer = BytesN::from_array(&env, &[7u8; 32]);
-    let second_relayer = BytesN::from_array(&env, &[8u8; 32]);
+    let first_relayer = BytesN::from_array(&env, &SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes());
+    let second_relayer = BytesN::from_array(&env, &SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes());
     bridge.add_relayer(&first_relayer, &None);
     bridge.add_relayer(&second_relayer, &None);
 
     let mut nonce = 0u64;
-    bridge.set_loyalty_token(&token_id, &1i128, &Some(nonce));
+    bridge.set_loyalty_token(&token_id, &1u32, &0i128, &Some(nonce));
     assert_eq!(
-        bridge.try_set_loyalty_token(&token_id, &1i128, &Some(nonce)),
+        bridge.try_set_loyalty_token(&token_id, &1u32, &0i128, &Some(nonce)),
         Err(Ok(BridgeError::DuplicateNonce))
     );
     nonce += 1;
@@ -766,6 +911,44 @@ fn test_unpause_emits_event() {
     let events = env.events().all();
     let (contract_id, _topics, _data) = &events.get(events.len() - 1).unwrap();
     assert_eq!(contract_id, &bridge_id);
+}
+
+#[test]
+fn test_remove_relayer_emits_event() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    let first = BytesN::from_array(&env, &[7u8; 32]);
+    let second = BytesN::from_array(&env, &[8u8; 32]);
+    bridge.add_relayer(&first, &None);
+    bridge.add_relayer(&second, &None);
+    bridge.remove_relayer(&first, &None);
+
+    assert!(!bridge.query_is_relayer(&first));
+    let events = env.events().all();
+    let (contract_id, topics, data) = events.get(events.len() - 1).unwrap();
+    assert_eq!(contract_id, bridge_id);
+    assert_eq!(topics, ("RelayerRemoved",).into_val(&env));
+    assert_eq!(data, (admin, first).into_val(&env));
+}
+
+#[test]
+fn test_remove_unknown_relayer_emits_nothing() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    let unknown = BytesN::from_array(&env, &[9u8; 32]);
+    let events_before = env.events().all().len();
+    bridge.remove_relayer(&unknown, &None);
+
+    assert!(!bridge.query_is_relayer(&unknown));
+    assert_eq!(env.events().all().len(), events_before);
 }
 
 #[test]
@@ -1041,6 +1224,43 @@ fn test_execute_upgrade_duplicate_nonce_fails() {
     );
 }
 
+#[test]
+fn test_schedule_upgrade_twice_without_cancel_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    let first_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let second_hash = BytesN::from_array(&env, &[2u8; 32]);
+    let executable_after_ledger = bridge.schedule_upgrade(&first_hash, &None);
+
+    // A second schedule must not silently replace the pending upgrade.
+    assert_eq!(
+        bridge.try_schedule_upgrade(&second_hash, &None),
+        Err(Ok(BridgeError::UpgradeAlreadyScheduled))
+    );
+    assert_eq!(
+        bridge.query_pending_upgrade(),
+        Some(crate::PendingUpgrade {
+            new_wasm_hash: first_hash,
+            executable_after_ledger,
+            expires_after_ledger: executable_after_ledger + 17_280,
+        })
+    );
+
+    // After cancelling, scheduling a replacement succeeds.
+    bridge.cancel_upgrade(&None);
+    assert_eq!(bridge.query_pending_upgrade(), None);
+    bridge.schedule_upgrade(&second_hash, &None);
+    assert_eq!(
+        bridge.query_pending_upgrade().map(|p| p.new_wasm_hash),
+        Some(second_hash)
+    );
+}
+
 // --------- Blocklist / Allowlist Tests ---------
 
 fn setup_bridge(env: &Env) -> (crate::OnboardingBridgeClient<'_>, Address, Address, Address) {
@@ -1195,7 +1415,7 @@ fn test_reclaim_accidentally_sent_tokens() {
 #[test]
 fn test_emergency_migration_keeps_reserved_tokens_recoverable() {
     let env = Env::default();
-    let (bridge, user, token_id, _admin) = setup_bridge(&env);
+    let (bridge, user, token_id, admin) = setup_bridge(&env);
     let new_contract = Address::generate(&env);
 
     bridge.set_fee_bps(&1000u32, &None);
@@ -1205,12 +1425,102 @@ fn test_emergency_migration_keeps_reserved_tokens_recoverable() {
 
     bridge.emergency_migrate(&new_contract, &true, &None);
 
+    // The snapshot must also publish limits, roles and counters.
+    let events = env.events().all();
+    let mut found_limits = false;
+    let mut found_roles = false;
+    let mut found_counters = false;
+    for (contract_id, topics, data) in events.iter() {
+        if contract_id != bridge.address {
+            continue;
+        }
+        let topics: Vec<soroban_sdk::Val> = topics.clone();
+        if topics.len() != 2 {
+            continue;
+        }
+        let kind: soroban_sdk::Symbol = topics.get(1).unwrap().into_val(&env);
+        if kind == soroban_sdk::Symbol::new(&env, "limits") {
+            let payload: (i128, i128, u32, u32) = data.into_val(&env);
+            assert_eq!(payload.0, 0i128);
+            assert_eq!(payload.1, 0i128);
+            assert_eq!(payload.2, MAX_ALLOWED_TTL);
+            assert_eq!(payload.3, MAX_ALLOWED_TTL);
+            found_limits = true;
+        } else if kind == soroban_sdk::Symbol::new(&env, "roles") {
+            let payload: (Address, Option<Address>, Option<Address>, BytesN<32>) =
+                data.into_val(&env);
+            assert_eq!(payload.0, admin);
+            assert_eq!(payload.1, None);
+            assert_eq!(payload.2, None);
+            assert_eq!(payload.3, BytesN::from_array(&env, &[0u8; 32]));
+            found_roles = true;
+        } else if kind == soroban_sdk::Symbol::new(&env, "counters") {
+            let payload: (u64, u64) = data.into_val(&env);
+            assert_eq!(payload, (0u64, 0u64));
+            found_counters = true;
+        }
+    }
+    assert!(found_limits, "missing EmergencyMigrate limits event");
+    assert!(found_roles, "missing EmergencyMigrate roles event");
+    assert!(found_counters, "missing EmergencyMigrate counters event");
+
     bridge.withdraw_fees(&token_id, &100i128, &None);
     assert_eq!(check_balance(&env, &token_id, &bridge.address), 0i128);
     assert_eq!(
         check_balance(&env, &token_id, &bridge.query_fee_collector()),
         100i128
     );
+}
+
+#[test]
+fn test_fund_crosschain_reserve_rejects_wrong_nonce() {
+    let env = Env::default();
+    let (bridge, _user, token_id, admin) = setup_bridge(&env);
+    mint_tokens(&env, &token_id, &admin, 1_000i128);
+
+    assert_eq!(
+        bridge.try_fund_crosschain_reserve(&token_id, &500i128, &Some(1u64)),
+        Err(Ok(crate::BridgeError::DuplicateNonce))
+    );
+    bridge.fund_crosschain_reserve(&token_id, &500i128, &Some(0u64));
+    assert_eq!(bridge.query_crosschain_reserve(&token_id), 500i128);
+    assert_eq!(
+        bridge.try_fund_crosschain_reserve(&token_id, &500i128, &Some(0u64)),
+        Err(Ok(crate::BridgeError::DuplicateNonce))
+    );
+}
+
+#[test]
+fn test_withdraw_crosschain_reserve_rejects_wrong_nonce() {
+    let env = Env::default();
+    let (bridge, _user, token_id, admin) = setup_bridge(&env);
+    mint_tokens(&env, &token_id, &admin, 1_000i128);
+    bridge.fund_crosschain_reserve(&token_id, &500i128, &None);
+
+    assert_eq!(
+        bridge.try_withdraw_crosschain_reserve(&token_id, &100i128, &Some(5u64)),
+        Err(Ok(crate::BridgeError::DuplicateNonce))
+    );
+    bridge.withdraw_crosschain_reserve(&token_id, &100i128, &Some(0u64));
+    assert_eq!(bridge.query_crosschain_reserve(&token_id), 400i128);
+}
+
+#[test]
+fn test_fund_crosschain_reserve_rejected_after_deactivation() {
+    let env = Env::default();
+    let (bridge, _user, token_id, admin) = setup_bridge(&env);
+    mint_tokens(&env, &token_id, &admin, 1_000i128);
+    bridge.fund_crosschain_reserve(&token_id, &500i128, &None);
+
+    bridge.emergency_migrate(&Address::generate(&env), &false, &None);
+
+    assert_eq!(
+        bridge.try_fund_crosschain_reserve(&token_id, &100i128, &None),
+        Err(Ok(crate::BridgeError::ContractDeactivated))
+    );
+    // Withdrawals remain available for recovery after deactivation.
+    bridge.withdraw_crosschain_reserve(&token_id, &500i128, &None);
+    assert_eq!(bridge.query_crosschain_reserve(&token_id), 0i128);
 }
 
 #[test]
@@ -1636,7 +1946,6 @@ fn test_query_all_balances_empty_input() {
     assert_eq!(balances.len(), 0);
 }
 
-#[ignore = "TODO(next-bounty): exercises a contract entry point that is still a todo!() stub; un-ignore once it is implemented"]
 #[test]
 fn test_query_all_balances_rejects_oversized_input() {
     let env = Env::default();
@@ -1645,19 +1954,25 @@ fn test_query_all_balances_rejects_oversized_input() {
     let bridge = create_bridge_client(&env, &bridge_id);
     bridge.initialize(&admin, &fee_collector, &0u32, &None);
 
-    // MAX_BATCH_SIZE is 100 — one more than that must be rejected.
+    // Register 100 real token contracts so the accepted-size call below
+    // exercises actual token balance lookups rather than random addresses.
     let mut assets: Vec<Address> = Vec::new(&env);
-    for _ in 0..101 {
-        assets.push_back(Address::generate(&env));
+    for _ in 0..100 {
+        let token_id = env.register(TestToken, ());
+        init_token(&env, &token_id, &admin);
+        assets.push_back(token_id);
     }
+
+    // Exactly MAX_BATCH_SIZE is accepted.
+    let balances = bridge.query_all_balances(&assets);
+    assert_eq!(balances.len(), 100);
+
+    // MAX_BATCH_SIZE is 100 — one more than that must be rejected.
+    assets.push_back(Address::generate(&env));
     assert_eq!(
         bridge.try_query_all_balances(&assets),
         Err(Ok(BridgeError::BatchTooLarge))
     );
-
-    // Exactly MAX_BATCH_SIZE is accepted.
-    assets.pop_back();
-    assert_eq!(bridge.query_all_balances(&assets).len(), 100);
 }
 
 #[test]
@@ -1874,6 +2189,38 @@ impl TestToken {
     }
 }
 
+/// Loyalty token whose `transfer` always panics, used to verify that a failing
+/// loyalty transfer does not revert the surrounding funding call (#1097).
+#[contract]
+pub struct PanickingToken;
+
+#[contractimpl]
+impl PanickingToken {
+    pub fn initialize(e: Env, admin: Address) {
+        e.storage().instance().set(&TDataKey::Admin, &admin);
+    }
+
+    pub fn mint(e: Env, to: Address, amount: i128) {
+        let admin: Address = e.storage().instance().get(&TDataKey::Admin).unwrap();
+        admin.require_auth();
+        let bal = Self::balance(e.clone(), to.clone());
+        e.storage()
+            .persistent()
+            .set(&(TDataKey::Balance, to), &(bal + amount));
+    }
+
+    pub fn balance(e: Env, id: Address) -> i128 {
+        e.storage()
+            .persistent()
+            .get(&(TDataKey::Balance, id))
+            .unwrap_or(0)
+    }
+
+    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) {
+        panic!("loyalty transfer failed");
+    }
+}
+
 pub(crate) mod swap_pool_contract {
     use super::*;
 
@@ -2042,10 +2389,71 @@ fn test_swap_rejects_non_whitelisted_source_asset() {
 }
 
 #[test]
+fn test_swap_rejects_same_source_and_target_asset() {
+    let env = Env::default();
+    let (bridge, user, source_token_id, _target_token_id) = setup_swap(&env);
+
+    let pool_id = env.register(SwapPool, ());
+    SwapPoolClient::new(&env, &pool_id).initialize(&source_token_id, &source_token_id, &1i128);
+    mint_tokens(&env, &source_token_id, &pool_id, 10_000i128);
+    bridge.add_swap_pool(&pool_id, &None);
+
+    let target = Address::generate(&env);
+    let swap_route = Vec::from_array(&env, [pool_id]);
+    assert_eq!(
+        bridge.try_fund_c_address_with_swap(
+            &user,
+            &target,
+            &source_token_id,
+            &source_token_id,
+            &500i128,
+            &400i128,
+            &swap_route,
+            &None,
+            &None,
+        ),
+        Err(Ok(BridgeError::InvalidAmount))
+    );
+    assert_eq!(check_balance(&env, &source_token_id, &user), 1_000i128);
+    assert_eq!(check_balance(&env, &source_token_id, &target), 0i128);
+}
+
+#[test]
 fn test_swap_rejects_source_daily_limit_exceeded() {
     let env = Env::default();
     let (bridge, user, source_token_id, target_token_id) = setup_swap(&env);
     bridge.set_source_daily_limit(&user, &source_token_id, &400i128, &None);
+
+    let pool_id = env.register(SwapPool, ());
+    SwapPoolClient::new(&env, &pool_id).initialize(&source_token_id, &target_token_id, &1i128);
+    mint_tokens(&env, &target_token_id, &pool_id, 10_000i128);
+    bridge.add_swap_pool(&pool_id, &None);
+
+    let target = Address::generate(&env);
+    let swap_route = Vec::from_array(&env, [pool_id]);
+    assert_eq!(
+        bridge.try_fund_c_address_with_swap(
+            &user,
+            &target,
+            &source_token_id,
+            &target_token_id,
+            &500i128,
+            &400i128,
+            &swap_route,
+            &None,
+            &None,
+        ),
+        Err(Ok(BridgeError::DailyLimitExceeded))
+    );
+    assert_eq!(check_balance(&env, &source_token_id, &user), 1_000i128);
+}
+
+#[test]
+fn test_swap_rejects_target_asset_daily_limit_exceeded() {
+    let env = Env::default();
+    let (bridge, user, source_token_id, target_token_id) = setup_swap(&env);
+    // Only the target_asset limit is set; the source_asset limit is disabled.
+    bridge.set_source_daily_limit(&user, &target_token_id, &400i128, &None);
 
     let pool_id = env.register(SwapPool, ());
     SwapPoolClient::new(&env, &pool_id).initialize(&source_token_id, &target_token_id, &1i128);
@@ -2095,6 +2503,37 @@ fn test_swap_uses_actual_target_tokens_received() {
             &target_token_id,
             &500i128,
             &400i128,
+            &swap_route,
+            &None,
+            &None,
+        ),
+        Err(Ok(BridgeError::SlippageExceeded))
+    );
+    assert_eq!(check_balance(&env, &target_token_id, &target), 0i128);
+}
+
+#[test]
+fn test_swap_slippage_guard_applies_to_post_fee_net_amount() {
+    let env = Env::default();
+    let (bridge, user, source_token_id, target_token_id) = setup_swap(&env);
+    bridge.set_fee_bps(&100u32, &None);
+
+    let pool_id = env.register(SwapPool, ());
+    SwapPoolClient::new(&env, &pool_id).initialize(&source_token_id, &target_token_id, &1i128);
+    mint_tokens(&env, &target_token_id, &pool_id, 10_000i128);
+    bridge.add_swap_pool(&pool_id, &None);
+
+    let target = Address::generate(&env);
+    let swap_route = Vec::from_array(&env, [pool_id]);
+    // Pool returns exactly 500, fee is 1% (5), so the target would receive 495.
+    assert_eq!(
+        bridge.try_fund_c_address_with_swap(
+            &user,
+            &target,
+            &source_token_id,
+            &target_token_id,
+            &500i128,
+            &500i128,
             &swap_route,
             &None,
             &None,
@@ -2342,7 +2781,6 @@ fn test_swap_deadline_in_future_passes() {
     assert_eq!(check_balance(&env, &target_token_id, &target), 500i128);
 }
 
-#[ignore = "TODO(next-bounty): exercises a contract entry point that is still a todo!() stub; un-ignore once it is implemented"]
 #[test]
 fn test_swap_slippage_exceeded_fails() {
     let env = Env::default();
@@ -2828,8 +3266,8 @@ fn test_batch_single_target() {
     assert_eq!(check_balance(&env, &token_id, &user), 999_000i128);
 }
 
-/// Duplicate target addresses — each entry is processed independently.
-#[ignore = "TODO(next-bounty): exercises a contract entry point that is still a todo!() stub; un-ignore once it is implemented"]
+/// Duplicate target addresses — each entry is transferred and evented
+/// separately, with the fee computed per entry (no aggregation).
 #[test]
 fn test_batch_duplicate_targets() {
     let env = Env::default();
@@ -2851,6 +3289,9 @@ fn test_batch_duplicate_targets() {
     );
     // Net: 990 + 1980 + 2970 = 5940
     assert_eq!(check_balance(&env, &token_id, &target), 5940i128);
+    // Three separate transfers into the target: 990, 1980 and 2970.
+    assert_eq!(check_balance(&env, &token_id, &user), 994_000i128);
+    assert_eq!(check_balance(&env, &token_id, &bridge.address), 60i128);
 }
 
 /// Target is same as source — source receives net amount back (self-fund).
@@ -3838,6 +4279,59 @@ mod commit_reveal_tests {
     }
 
     #[test]
+    fn test_reveal_at_deadline_fails() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let (bridge, user, token_id) = setup_commit_reveal(&env);
+        let target = Address::generate(&env);
+
+        let hash = amount_hash(
+            &env,
+            &bridge.address,
+            &user,
+            &target,
+            &token_id,
+            500i128,
+            10u64,
+        );
+        let id = bridge.commit_fund(&user, &target, &token_id, &hash, &1_500u64);
+
+        advance_past_min_delay(&env);
+        env.ledger().set_timestamp(1_500);
+
+        assert_eq!(
+            bridge.try_reveal_fund(&id, &user, &target, &token_id, &500i128, &10u64),
+            Err(Ok(BridgeError::CommitmentExpired))
+        );
+        assert_eq!(check_balance(&env, &token_id, &target), 0i128);
+    }
+
+    #[test]
+    fn test_reveal_just_before_deadline_succeeds() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let (bridge, user, token_id) = setup_commit_reveal(&env);
+        let target = Address::generate(&env);
+
+        let hash = amount_hash(
+            &env,
+            &bridge.address,
+            &user,
+            &target,
+            &token_id,
+            500i128,
+            12u64,
+        );
+        let id = bridge.commit_fund(&user, &target, &token_id, &hash, &1_500u64);
+
+        advance_past_min_delay(&env);
+        env.ledger().set_timestamp(1_499);
+
+        bridge.reveal_fund(&id, &user, &target, &token_id, &500i128, &12u64);
+        assert_eq!(check_balance(&env, &token_id, &target), 495i128);
+    }
+
+    #[test]
     fn test_reveal_twice_fails() {
         let env = Env::default();
         env.ledger().set_timestamp(1_000);
@@ -3919,6 +4413,57 @@ mod commit_reveal_tests {
             Err(Ok(BridgeError::CommitmentNotFound))
         );
     }
+
+    #[test]
+    fn test_source_can_cancel_commitment_while_paused() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let (bridge, user, token_id) = setup_commit_reveal(&env);
+        let target = Address::generate(&env);
+
+        let hash = amount_hash(
+            &env,
+            &bridge.address,
+            &user,
+            &target,
+            &token_id,
+            500i128,
+            13u64,
+        );
+        let id = bridge.commit_fund(&user, &target, &token_id, &hash, &2_000u64);
+
+        bridge.pause(&None);
+        bridge.cancel_commitment(&id);
+        assert_eq!(
+            bridge.try_query_commitment(&id),
+            Err(Ok(BridgeError::CommitmentNotFound))
+        );
+    }
+
+    #[test]
+    fn test_cancel_commitment_extends_instance_ttl() {
+        let env = Env::default();
+        env.ledger().set_timestamp(1_000);
+        let (bridge, user, token_id) = setup_commit_reveal(&env);
+        let target = Address::generate(&env);
+
+        let hash = amount_hash(
+            &env,
+            &bridge.address,
+            &user,
+            &target,
+            &token_id,
+            500i128,
+            13u64,
+        );
+        let id = bridge.commit_fund(&user, &target, &token_id, &hash, &2_000u64);
+
+        env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+        bridge.cancel_commitment(&id);
+
+        let ttl = env.as_contract(&bridge.address, || env.storage().instance().get_ttl());
+        assert!(ttl >= MAX_ALLOWED_TTL);
+    }
 }
 
 /********** Cross-chain Onboarding Tests **********/
@@ -3937,6 +4482,7 @@ mod crosschain_tests {
     /// Replicates the contract's payload hash for a given set of call arguments.
     fn build_payload_hash(
         env: &Env,
+        bridge_id: &soroban_sdk::Address,
         chain_id: u32,
         tx_hash: &BytesN<32>,
         target: &soroban_sdk::Address,
@@ -3953,6 +4499,12 @@ mod crosschain_tests {
 
         // Mirror the contract: hash each address's strkey bytes
         let mut addr_buf = [0u8; 64];
+        let contract_strkey = bridge_id.clone().to_string();
+        let clen = contract_strkey.len() as usize;
+        contract_strkey.copy_into_slice(&mut addr_buf[..clen]);
+        let contract_raw = Bytes::from_slice(env, &addr_buf[..clen]);
+        let contract_bytes: Bytes = env.crypto().sha256(&contract_raw).into();
+
         let target_strkey = target.clone().to_string();
         let tlen = target_strkey.len() as usize;
         target_strkey.copy_into_slice(&mut addr_buf[..tlen]);
@@ -3968,6 +4520,9 @@ mod crosschain_tests {
         let nonce_bytes: Bytes = nonce.into();
 
         let mut payload = Bytes::new(env);
+        payload.extend_from_slice(b"onboarding_bridge_crosschain_v2");
+        payload.append(&env.ledger().network_id());
+        payload.append(&contract_bytes);
         payload.extend_from_array(&chain_id.to_be_bytes());
         payload.append(&tx_hash_bytes);
         payload.append(&target_bytes);
@@ -4022,7 +4577,7 @@ mod crosschain_tests {
 
         // Seed dedicated cross-chain liquidity via the admin deposit path.
         TestTokenClient::new(env, &token_id).mint(&admin, &10_000i128);
-        bridge.fund_crosschain_reserve(&token_id, &10_000i128);
+        bridge.fund_crosschain_reserve(&token_id, &10_000i128, &None);
 
         (bridge_id, token_id, admin, bridge)
     }
@@ -4176,6 +4731,54 @@ mod crosschain_tests {
                 &1u32, &tx_hash, &target, &token_id, &100i128, &sigs
             ),
             Err(Ok(BridgeError::ReplayedNonce))
+        );
+    }
+
+    #[test]
+    fn test_crosschain_fee_accrues_to_fee_collector() {
+        let env = Env::default();
+        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+
+        let sk = make_signing_key([9u8; 32]);
+        bridge.add_relayer(
+            &BytesN::from_array(&env, sk.verifying_key().as_bytes()),
+            &None,
+        );
+        bridge.set_relayer_threshold(&1u32, &None);
+
+        let target = soroban_sdk::Address::generate(&env);
+        let tx_hash = BytesN::from_array(&env, &[0x5a; 32]);
+        let chain_id: u32 = 1;
+        let amount: i128 = 1000;
+
+        let payload_hash = build_payload_hash(&env, chain_id, &tx_hash, &target, &token_id, amount);
+        let sigs = Vec::from_array(&env, [make_relayer_sig(&env, &sk, &payload_hash)]);
+
+        bridge.fund_c_address_crosschain(&chain_id, &tx_hash, &target, &token_id, &amount, &sigs);
+
+        // 1% fee on 1000 = 10; net = 990.
+        assert_eq!(
+            TestTokenClient::new(&env, &token_id).balance(&target),
+            990i128
+        );
+        assert_eq!(bridge.query_crosschain_reserve(&token_id), 10_000 - 1000);
+        assert_eq!(bridge.query_accrued_fees(&token_id), 10i128);
+        assert_eq!(bridge.query_total_fees_collected(&token_id), 10i128);
+
+        let events = env.events().all();
+        let (contract_id, topics, data) = events.get(events.len() - 1).unwrap();
+        assert_eq!(contract_id, _bridge_id);
+        assert_eq!(
+            topics,
+            (
+                soroban_sdk::Symbol::new(&env, "CrossChainFunded"),
+                target.clone(),
+            )
+                .into_val(&env)
+        );
+        assert_eq!(
+            data,
+            (chain_id, tx_hash.clone(), amount, 10i128, token_id.clone()).into_val(&env)
         );
     }
 
@@ -4504,7 +5107,7 @@ mod crosschain_tests {
                 <= bridge.query_contract_balance(&token_id)
         );
 
-        bridge.withdraw_crosschain_reserve(&token_id, &2_080i128);
+        bridge.withdraw_crosschain_reserve(&token_id, &2_080i128, &None);
         assert_eq!(bridge.query_crosschain_reserve(&token_id), 0i128);
         assert_eq!(bridge.query_contract_balance(&token_id), 5i128);
     }
@@ -4578,6 +5181,50 @@ fn test_loyalty_rewards_preserve_bridged_asset_reserves() {
         "funding should skip rewards when only reserved funds remain"
     );
 
+}
+
+#[test]
+fn test_loyalty_rewards_do_not_drain_crosschain_reserve() {
+    let env = Env::default();
+    let (bridge, user, asset, admin) = setup_bridge(&env);
+    let bridge_id = bridge.address.clone();
+    let target = Address::generate(&env);
+
+    bridge.set_loyalty_token(&asset, &200i128);
+    mint_tokens(&env, &asset, &admin, 1_000i128);
+    bridge.fund_crosschain_reserve(&asset, &1_000i128);
+    assert_eq!(bridge.query_crosschain_reserve(&asset), 1_000i128);
+
+    bridge.fund_c_address(&user, &target, &asset, &100i128, &None, &None);
+
+    assert!(
+        count_events_with_topic(&env, &bridge_id, "LoyaltyMintSkipped") > 0,
+        "loyalty mint must be skipped when only the cross-chain reserve remains"
+    );
+    assert_eq!(bridge.query_crosschain_reserve(&asset), 1_000i128);
+    assert_eq!(check_balance(&env, &asset, &bridge_id), 1_100i128);
+}
+
+#[test]
+fn test_loyalty_transfer_failure_does_not_revert_funding() {
+    let env = Env::default();
+    let (bridge, user, asset, admin) = setup_bridge(&env);
+    let bridge_id = bridge.address.clone();
+    let target = Address::generate(&env);
+
+    let loyalty_token_id = env.register(PanickingToken, ());
+    PanickingTokenClient::new(&env, &loyalty_token_id).initialize(&admin);
+    mint_tokens(&env, &loyalty_token_id, &bridge_id, 1_000i128);
+
+    bridge.set_loyalty_token(&loyalty_token_id, &10i128);
+
+    bridge.fund_c_address(&user, &target, &asset, &100i128, &None, &None);
+
+    assert_eq!(check_balance(&env, &asset, &target), 100i128);
+    assert!(
+        count_events_with_topic(&env, &bridge_id, "LoyaltyMintFailed") > 0,
+        "a failing loyalty transfer must emit LoyaltyMintFailed, not revert"
+    );
 }
 
 #[ignore = "TODO(next-bounty): exercises a contract entry point that is still a todo!() stub; un-ignore once it is implemented"]
@@ -5589,6 +6236,43 @@ fn test_emergency_migrate_basic() {
 }
 
 #[test]
+fn test_query_is_deactivated_and_migrated_to() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    assert!(!bridge.query_is_deactivated());
+    assert_eq!(bridge.query_migrated_to(), None);
+
+    let new_contract = Address::generate(&env);
+    env.mock_all_auths();
+    bridge.emergency_migrate(&new_contract, &false, &None);
+
+    assert!(bridge.query_is_deactivated());
+    assert_eq!(bridge.query_migrated_to(), Some(new_contract));
+}
+
+#[test]
+fn test_emergency_migrate_extends_instance_ttl() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    env.mock_all_auths();
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.emergency_migrate(&Address::generate(&env), &false, &None);
+
+    let ttl = env.as_contract(&bridge_id, || env.storage().instance().get_ttl());
+    assert!(ttl >= MAX_ALLOWED_TTL);
+}
+
+#[test]
 #[should_panic]
 fn test_emergency_migrate_non_admin_rejected() {
     let env = Env::default();
@@ -5604,6 +6288,62 @@ fn test_emergency_migrate_non_admin_rejected() {
     use soroban_sdk::xdr::SorobanAuthorizationEntry;
     env.set_auths(&[] as &[SorobanAuthorizationEntry]);
     bridge.emergency_migrate(&new_contract, &true, &None);
+}
+
+// Issue #1099: an asset removed from the whitelist while it still holds fees
+// and timelocked funds must still appear in the migration snapshot, flagged as
+// no longer whitelisted.
+#[test]
+fn test_emergency_migrate_exports_dewhitelisted_asset_with_balances() {
+    let env = Env::default();
+    env.ledger().set_timestamp(1_000);
+    let (bridge, user, token_id, _admin) = setup_bridge(&env);
+    let target = Address::generate(&env);
+    let new_contract = Address::generate(&env);
+
+    bridge.set_fee_bps(&1000u32, &None);
+    bridge.fund_c_address(&user, &target, &token_id, &500i128, &None, &None);
+    bridge.fund_c_address_timelocked(
+        &user, &target, &token_id, &500i128, &1_100u64, &0u64, &None, &None,
+    );
+    bridge.remove_asset(&token_id, &None);
+    assert!(!bridge.query_is_asset_whitelisted(&token_id));
+
+    bridge.emergency_migrate(&new_contract, &true, &None);
+
+    let events = env.events().all();
+    let mut found = false;
+    for i in 0..events.len() {
+        let (contract_id, topics, data) = events.get(i).unwrap();
+        if contract_id != bridge.address {
+            continue;
+        }
+        let topics: Vec<soroban_sdk::Val> = topics;
+        if topics.len() != 2 {
+            continue;
+        }
+        let kind: soroban_sdk::Symbol = topics.get(0).unwrap().into_val(&env);
+        let section: soroban_sdk::Symbol = topics.get(1).unwrap().into_val(&env);
+        if kind != soroban_sdk::Symbol::new(&env, "EmergencyMigrate")
+            || section != soroban_sdk::Symbol::new(&env, "assets")
+        {
+            continue;
+        }
+        let (_whitelist, _pools, assets): (
+            soroban_sdk::Map<Address, bool>,
+            soroban_sdk::Map<Address, bool>,
+            Vec<crate::MigrationAssetState>,
+        ) = data.into_val(&env);
+        for state in assets.iter() {
+            if state.asset == token_id {
+                found = true;
+                assert!(!state.whitelisted);
+                assert_eq!(state.counters.accrued_fees, 50i128);
+                assert_eq!(state.counters.locked_timelock, 500i128);
+            }
+        }
+    }
+    assert!(found, "de-whitelisted asset missing from migration snapshot");
 }
 
 /********** Meta-fund pubkey/source binding **********/
@@ -5629,7 +6369,7 @@ fn test_meta_fund_rejects_pubkey_source_mismatch() {
     let target = Address::generate(&env);
 
     // `user` registers pubkey_a as their meta-tx signer.
-    let pubkey_a = BytesN::from_array(&env, &[0xAAu8; 32]);
+    let pubkey_a = BytesN::from_array(&env, &SigningKey::from_bytes(&[0xAAu8; 32]).verifying_key().to_bytes());
     bridge.register_meta_signer(&user, &pubkey_a);
 
     // A relayer attempts to submit a meta-tx for `user` using an unrelated
@@ -5676,7 +6416,6 @@ fn test_meta_fund_rejects_unregistered_source() {
     let target = Address::generate(&env);
     let pubkey = BytesN::from_array(&env, &[0xCCu8; 32]);
     let bogus_signature = BytesN::from_array(&env, &[0u8; 64]);
-
     let params = MetaFundParams {
         network_id: network_id.clone(),
         source: user.clone(),
@@ -5701,12 +6440,154 @@ fn test_meta_signer_can_be_unregistered() {
     let bridge = create_bridge_client(&env, &bridge_id);
 
     bridge.initialize(&admin, &fee_collector, &100u32, &None);
-    let pubkey = BytesN::from_array(&env, &[0xCCu8; 32]);
+    let pubkey = BytesN::from_array(&env, &SigningKey::from_bytes(&[0xCCu8; 32]).verifying_key().to_bytes());
     bridge.register_meta_signer(&user, &pubkey);
     assert_eq!(bridge.query_meta_signer(&user), Some(pubkey));
 
     bridge.unregister_meta_signer(&user);
     assert_eq!(bridge.query_meta_signer(&user), None);
+}
+
+#[test]
+fn test_meta_signer_can_be_unregistered_while_paused() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    let network_id = env.ledger().network_id();
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+    mint_tokens(&env, &token_id, &user, 1000i128);
+
+    let seed = [0x42u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pubkey = BytesN::from_array(&env, signing_key.verifying_key().as_bytes());
+    bridge.register_meta_signer(&user, &pubkey);
+
+    bridge.pause(&None);
+    bridge.unregister_meta_signer(&user);
+    assert_eq!(bridge.query_meta_signer(&user), None);
+    bridge.unpause(&None);
+
+    let target = Address::generate(&env);
+    let amount: i128 = 500;
+    let nonce: u64 = 0;
+    let deadline: u64 = 2_000_000;
+    let payload_hash = build_meta_fund_payload_hash(
+        &env,
+        &bridge_id,
+        &network_id,
+        &user,
+        &target,
+        &token_id,
+        amount,
+        nonce,
+        deadline,
+    );
+    let signature = sign_meta_fund_payload(&env, &signing_key, &payload_hash);
+
+    let params = MetaFundParams {
+        network_id: network_id.clone(),
+        source: user.clone(),
+        target,
+        asset: token_id.clone(),
+        amount,
+        nonce,
+        deadline,
+    };
+
+    assert_eq!(
+        bridge.try_execute_meta_fund(&params, &pubkey, &signature),
+        Err(Ok(BridgeError::MetaTxPubkeySourceMismatch))
+    );
+}
+
+#[test]
+fn test_add_relayer_rejects_invalid_pubkey() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    // All-zero bytes are a small-order (weak) point.
+    let small_order = BytesN::from_array(&env, &[0u8; 32]);
+    assert_eq!(
+        bridge.try_add_relayer(&small_order, &None),
+        Err(Ok(BridgeError::InvalidPubkey))
+    );
+
+    // 0xFF..FF is not a valid compressed Edwards point.
+    let non_decompressing = BytesN::from_array(&env, &[0xFFu8; 32]);
+    assert_eq!(
+        bridge.try_add_relayer(&non_decompressing, &None),
+        Err(Ok(BridgeError::InvalidPubkey))
+    );
+
+    assert!(!bridge.query_is_relayer(&small_order));
+    assert!(!bridge.query_is_relayer(&non_decompressing));
+}
+
+#[test]
+fn test_register_meta_signer_rejects_invalid_pubkey() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    let small_order = BytesN::from_array(&env, &[0u8; 32]);
+    assert_eq!(
+        bridge.try_register_meta_signer(&user, &small_order),
+        Err(Ok(BridgeError::InvalidPubkey))
+    );
+
+    let non_decompressing = BytesN::from_array(&env, &[0xFFu8; 32]);
+    assert_eq!(
+        bridge.try_register_meta_signer(&user, &non_decompressing),
+        Err(Ok(BridgeError::InvalidPubkey))
+    );
+
+    assert_eq!(bridge.query_meta_signer(&user), None);
+}
+
+#[test]
+fn test_register_meta_signer_extends_instance_ttl() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    let pubkey = BytesN::from_array(&env, &[0xCCu8; 32]);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.register_meta_signer(&user, &pubkey);
+
+    let ttl = env.as_contract(&bridge_id, || env.storage().instance().get_ttl());
+    assert!(ttl >= MAX_ALLOWED_TTL);
+}
+
+#[test]
+fn test_unregister_meta_signer_extends_instance_ttl() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    let pubkey = BytesN::from_array(&env, &[0xCCu8; 32]);
+    bridge.register_meta_signer(&user, &pubkey);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.unregister_meta_signer(&user);
+
+    let ttl = env.as_contract(&bridge_id, || env.storage().instance().get_ttl());
+    assert!(ttl >= MAX_ALLOWED_TTL);
 }
 
 /// Replicates the contract's payload-hash construction for `execute_meta_fund`
@@ -5847,6 +6728,58 @@ fn test_meta_fund_accepts_documented_payload_layout() {
     assert_eq!(check_balance(&env, &token_id, &user), 500i128);
 }
 
+/// Fixed cross-check vector for the TypeScript SDK's `computeMetaFundPayload`
+/// and `signMetaFund` (sdk/src/__tests__/metaFundPayload.test.ts). The SDK test
+/// asserts the same hex values, so both sides stay byte-for-byte aligned.
+#[test]
+fn test_meta_fund_payload_matches_sdk_vector() {
+    fn from_hex<const N: usize>(hex: &str) -> [u8; N] {
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => panic!("bad hex digit"),
+        };
+        let raw = hex.as_bytes();
+        assert_eq!(raw.len(), N * 2);
+        let mut out = [0u8; N];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = (digit(raw[2 * i]) << 4) | digit(raw[2 * i + 1]);
+        }
+        out
+    }
+
+    let env = Env::default();
+    let addr = |s: &str| Address::from_string(&soroban_sdk::String::from_str(&env, s));
+    let bridge = addr("CAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQC526");
+    let source = addr("GDVEU3DD4KOFECV66VIHWEZOYX4ZKR3WV27L464SIIPOU2IUI3JCZA57");
+    let target = addr("CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ");
+    let asset = addr("CABQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGCK3");
+    // sha256("Test SDF Network ; September 2015")
+    let network_id: BytesN<32> = env
+        .crypto()
+        .sha256(&Bytes::from_slice(&env, b"Test SDF Network ; September 2015"))
+        .into();
+
+    let hash = build_meta_fund_payload_hash(
+        &env, &bridge, &network_id, &source, &target, &asset, 500, 7, 2_000_000,
+    );
+    assert_eq!(
+        hash.to_array(),
+        from_hex::<32>("fac2414dcdfa5435abbce2b83899586628a7e65bc3d4e482b56050e1080df43f")
+    );
+
+    let signing_key = SigningKey::from_bytes(&[0x42u8; 32]);
+    assert_eq!(
+        *signing_key.verifying_key().as_bytes(),
+        from_hex::<32>("2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12")
+    );
+    let signature = sign_meta_fund_payload(&env, &signing_key, &hash);
+    assert_eq!(
+        signature.to_array(),
+        from_hex::<64>("6e5d0d03a04f9f4baff800aae0cf7443aa5d307f99e21f3ee2ac9a257d1259feb3a3b5c7b6c3dfd6bce7762b01e1e20ebc02e1f05a3a9cea062d7db0513a7d04")
+    );
+}
+
 #[test]
 fn test_meta_fund_expired_deadline_fails() {
     let env = Env::default();
@@ -5970,6 +6903,63 @@ fn test_meta_fund_nonce_replay_rejected() {
         bridge.try_execute_meta_fund(&params2, &pubkey, &signature),
         Err(Ok(BridgeError::MetaTxNonceAlreadyUsed))
     );
+}
+
+// Documents the chosen nonce semantics: any unused `u64` is accepted for a
+// source and ordering is not enforced. A high nonce may be used before a lower
+// one, and the lower one is still accepted afterwards; only reuse is rejected.
+#[test]
+fn test_meta_fund_accepts_out_of_order_nonces() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    let network_id = env.ledger().network_id();
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &0u32, &None);
+    bridge.add_asset(&token_id, &None);
+    mint_tokens(&env, &token_id, &user, 2000i128);
+
+    let seed = [0x5Au8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pubkey = BytesN::from_array(&env, signing_key.verifying_key().as_bytes());
+    bridge.register_meta_signer(&user, &pubkey);
+
+    let amount: i128 = 500;
+    let deadline: u64 = 2_000_000;
+    soroban_sdk::token::Client::new(&env, &token_id).approve(&user, &bridge_id, &2000i128, &100u32);
+
+    // Use a high nonce first, then a lower, never-used nonce.
+    for nonce in [1_000u64, 7u64] {
+        let target = Address::generate(&env);
+        let payload_hash = build_meta_fund_payload_hash(
+            &env,
+            &bridge_id,
+            &network_id,
+            &user,
+            &target,
+            &token_id,
+            amount,
+            nonce,
+            deadline,
+        );
+        let signature = sign_meta_fund_payload(&env, &signing_key, &payload_hash);
+        let params = MetaFundParams {
+            network_id: network_id.clone(),
+            source: user.clone(),
+            target: target.clone(),
+            asset: token_id.clone(),
+            amount,
+            nonce,
+            deadline,
+        };
+
+        assert!(!bridge.query_meta_tx_nonce_used(&user, &nonce));
+        bridge.execute_meta_fund(&params, &pubkey, &signature);
+        assert!(bridge.query_meta_tx_nonce_used(&user, &nonce));
+        assert_eq!(check_balance(&env, &token_id, &target), 500i128);
+    }
 }
 
 #[test]
@@ -6225,7 +7215,7 @@ fn test_extend_persistent_ttl_extends_asset_keys() {
     bridge.add_asset(&token_id, &None);
     mint_tokens(&env, &token_id, &user, 1000i128);
     mint_tokens(&env, &token_id, &admin, 1000i128);
-    bridge.fund_crosschain_reserve(&token_id, &1000i128);
+    bridge.fund_crosschain_reserve(&token_id, &1000i128, &None);
     bridge.fund_c_address(
         &user,
         &Address::generate(&env),
@@ -6276,16 +7266,12 @@ fn test_extend_source_persistent_ttl_extends_source_keys() {
     let seq = env.ledger().sequence();
     bridge.verify_auth_entry(&user, &0u64, &0u32, &(seq + 100));
 
-    // The daily-usage key is scoped by calendar day, derived the same way
-    // `check_daily_limit` derives it internally.
-    let day = env.ledger().timestamp() / 86_400;
-
+    // `DailyUsage` lives in temporary storage and is not extended here.
     env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
     bridge.extend_source_persistent_ttl(&user, &token_id, &200_000u32, &None);
 
     let expected_keys = [
         DataKey::SourceDailyLimit(user.clone(), token_id.clone()),
-        DataKey::DailyUsage(user.clone(), token_id.clone(), day),
         DataKey::UserDeposit(user.clone(), token_id.clone()),
         DataKey::SourceBridgedVolume(user.clone(), token_id.clone()),
         DataKey::Nonce(user.clone()),
@@ -6470,8 +7456,8 @@ fn test_daily_limit_blocks_excess_funding() {
     assert_eq!(check_balance(&env, &token_id, &bridge_id), 0i128);
 }
 
-// Verify that the daily limit counter resets on the next UTC day,
-// allowing transfers that would have been blocked the previous day.
+// Verify that usage leaves the rolling 24-hour window after a full day,
+// allowing transfers that would have been blocked earlier.
 #[test]
 fn test_daily_limit_resets_next_day() {
     let env = Env::default();
@@ -6503,171 +7489,98 @@ fn test_daily_limit_resets_next_day() {
         Err(Ok(BridgeError::DailyLimitExceeded))
     );
 
-    // Advance to the next UTC day (86 400 seconds later).
+    // Advance a full rolling window (86 400 seconds later).
     advance_ledger_time(&env, env.ledger().timestamp() + 86_400);
 
-    // After the day rolls over the limit should reset, allowing a fresh transfer.
+    // Once the earlier usage leaves the window the limit frees up again.
     let target2 = Address::generate(&env);
     bridge.fund_c_address(&user, &target2, &token_id, &500i128, &None, &None);
     assert_eq!(check_balance(&env, &token_id, &target2), 495i128);
 }
 
-/********** Contract-wide asset daily cap / default source limit **********/
-
-// Two unrelated sources each below the cap are fine individually, but the
-// second call is rejected once their combined gross flow exceeds the cap.
+// A source must not be able to move 2x its limit by straddling a UTC midnight
+// boundary: the window is rolling, not calendar-based.
 #[test]
-fn test_asset_daily_cap_blocks_second_unrelated_source() {
+fn test_daily_limit_rolling_window_across_utc_midnight() {
     let env = Env::default();
-    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (admin, user, fee_collector) = create_test_users(&env);
     let (bridge_id, token_id) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);
     init_token(&env, &token_id, &admin);
 
-    bridge.initialize(&admin, &fee_collector, &0u32, &None);
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
     bridge.add_asset(&token_id, &None);
-    bridge.set_asset_daily_limit(&token_id, &500i128, &None);
+    bridge.set_source_daily_limit(&user, &token_id, &500i128, &None);
 
-    let source_a = Address::generate(&env);
-    let source_b = Address::generate(&env);
-    mint_tokens(&env, &token_id, &source_a, 1000i128);
-    mint_tokens(&env, &token_id, &source_b, 1000i128);
+    mint_tokens(&env, &token_id, &user, 2000i128);
 
+    // One second before a UTC day boundary: spend the whole limit.
+    advance_ledger_time(&env, 86_399);
     bridge.fund_c_address(
-        &source_a,
+        &user,
+        &Address::generate(&env),
+        &token_id,
+        &500i128,
+        &None,
+        &None,
+    );
+
+    // Two seconds later (just after midnight) the earlier spend still counts.
+    advance_ledger_time(&env, 86_401);
+    assert_eq!(
+        bridge.try_fund_c_address(
+            &user,
+            &Address::generate(&env),
+            &token_id,
+            &500i128,
+            &None,
+            &None
+        ),
+        Err(Ok(BridgeError::DailyLimitExceeded))
+    );
+}
+
+// Usage is recorded even when no limit is configured, so a limit set later in
+// the same window immediately counts volume already bridged.
+#[test]
+fn test_daily_limit_set_after_funding_counts_earlier_usage() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    mint_tokens(&env, &token_id, &user, 2000i128);
+
+    // No limit configured yet: fund 400.
+    bridge.fund_c_address(
+        &user,
         &Address::generate(&env),
         &token_id,
         &400i128,
         &None,
         &None,
     );
-    assert_eq!(bridge.query_asset_daily_usage(&token_id), 400i128);
+
+    // Limit of 500 set afterwards; the earlier 400 already counts.
+    bridge.set_source_daily_limit(&user, &token_id, &500i128, &None);
 
     assert_eq!(
         bridge.try_fund_c_address(
-            &source_b,
+            &user,
             &Address::generate(&env),
             &token_id,
-            &200i128,
-            &None,
-            &None
-        ),
-        Err(Ok(BridgeError::AssetDailyLimitExceeded))
-    );
-    assert_eq!(bridge.query_asset_daily_usage(&token_id), 400i128);
-    assert_eq!(check_balance(&env, &token_id, &source_b), 1000i128);
-}
-
-// The relayed cross-chain payout path must share the same asset-wide cap even
-// though it has no on-chain `source`.
-#[test]
-fn test_asset_daily_cap_covers_crosschain_payout() {
-    let env = Env::default();
-    let (admin, user, fee_collector) = create_test_users(&env);
-    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
-    let bridge = create_bridge_client(&env, &bridge_id);
-    init_token(&env, &token_id, &admin);
-
-    bridge.initialize(&admin, &fee_collector, &0u32, &None);
-    bridge.add_asset(&token_id, &None);
-    bridge.set_asset_daily_limit(&token_id, &100i128, &None);
-
-    let target = Address::generate(&env);
-    let tx_hash = BytesN::from_array(&env, &[0x11; 32]);
-    let sigs = Vec::new(&env);
-    assert_eq!(
-        bridge.try_fund_c_address_crosschain(&1u32, &tx_hash, &target, &token_id, &101i128, &sigs),
-        Err(Ok(BridgeError::AssetDailyLimitExceeded))
-    );
-
-    // A standard funding call still has quota left, proving the rejected
-    // payout did not consume any of the asset's daily allowance.
-    mint_tokens(&env, &token_id, &user, 100i128);
-    bridge.fund_c_address(&user, &target, &token_id, &100i128, &None, &None);
-    assert_eq!(bridge.query_asset_daily_usage(&token_id), 100i128);
-}
-
-// A source with no explicit entry is bound by the per-asset default, while an
-// explicit entry (including the documented `0` = disable) overrides it.
-#[test]
-fn test_default_source_daily_limit_binds_fresh_addresses() {
-    let env = Env::default();
-    let (admin, _user, fee_collector) = create_test_users(&env);
-    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
-    let bridge = create_bridge_client(&env, &bridge_id);
-    init_token(&env, &token_id, &admin);
-
-    bridge.initialize(&admin, &fee_collector, &0u32, &None);
-    bridge.add_asset(&token_id, &None);
-    bridge.set_default_source_daily_limit(&token_id, &100i128, &None);
-    assert_eq!(bridge.query_default_source_daily_limit(&token_id), 100i128);
-    assert_eq!(
-        bridge.query_source_daily_limit(&Address::generate(&env), &token_id),
-        0i128
-    );
-
-    let fresh = Address::generate(&env);
-    mint_tokens(&env, &token_id, &fresh, 500i128);
-    bridge.fund_c_address(
-        &fresh,
-        &Address::generate(&env),
-        &token_id,
-        &100i128,
-        &None,
-        &None,
-    );
-    assert_eq!(
-        bridge.try_fund_c_address(
-            &fresh,
-            &Address::generate(&env),
-            &token_id,
-            &1i128,
+            &101i128,
             &None,
             &None
         ),
         Err(Ok(BridgeError::DailyLimitExceeded))
     );
 
-    // Explicit limit wins over the default.
-    let explicit = Address::generate(&env);
-    bridge.set_source_daily_limit(&explicit, &token_id, &200i128, &None);
-    mint_tokens(&env, &token_id, &explicit, 500i128);
-    bridge.fund_c_address(
-        &explicit,
-        &Address::generate(&env),
-        &token_id,
-        &200i128,
-        &None,
-        &None,
-    );
-
-    // Explicit 0 disables the fallback for that source.
-    let disabled = Address::generate(&env);
-    bridge.set_source_daily_limit(&disabled, &token_id, &0i128, &None);
-    mint_tokens(&env, &token_id, &disabled, 500i128);
-    bridge.fund_c_address(
-        &disabled,
-        &Address::generate(&env),
-        &token_id,
-        &300i128,
-        &None,
-        &None,
-    );
-}
-
-#[test]
-fn test_asset_daily_cap_resets_next_day() {
-    let env = Env::default();
-    let (admin, user, fee_collector) = create_test_users(&env);
-    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
-    let bridge = create_bridge_client(&env, &bridge_id);
-    init_token(&env, &token_id, &admin);
-
-    bridge.initialize(&admin, &fee_collector, &0u32, &None);
-    bridge.add_asset(&token_id, &None);
-    bridge.set_asset_daily_limit(&token_id, &100i128, &None);
-    mint_tokens(&env, &token_id, &user, 1000i128);
-
+    // 100 more fits exactly within the remaining capacity.
     bridge.fund_c_address(
         &user,
         &Address::generate(&env),
@@ -6676,67 +7589,6 @@ fn test_asset_daily_cap_resets_next_day() {
         &None,
         &None,
     );
-    assert_eq!(
-        bridge.try_fund_c_address(
-            &user,
-            &Address::generate(&env),
-            &token_id,
-            &1i128,
-            &None,
-            &None
-        ),
-        Err(Ok(BridgeError::AssetDailyLimitExceeded))
-    );
-
-    advance_ledger_time(&env, env.ledger().timestamp() + 86_400);
-    assert_eq!(bridge.query_asset_daily_usage(&token_id), 0i128);
-    bridge.fund_c_address(
-        &user,
-        &Address::generate(&env),
-        &token_id,
-        &100i128,
-        &None,
-        &None,
-    );
-}
-
-#[test]
-fn test_asset_daily_limit_setter_validation_and_event() {
-    let env = Env::default();
-    let (admin, _user, fee_collector) = create_test_users(&env);
-    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
-    let bridge = create_bridge_client(&env, &bridge_id);
-    init_token(&env, &token_id, &admin);
-
-    bridge.initialize(&admin, &fee_collector, &0u32, &None);
-    bridge.add_asset(&token_id, &None);
-
-    assert_eq!(
-        bridge.try_set_asset_daily_limit(&token_id, &-1i128, &None),
-        Err(Ok(BridgeError::InvalidAmount))
-    );
-    assert_eq!(
-        bridge.try_set_default_source_daily_limit(&token_id, &-1i128, &None),
-        Err(Ok(BridgeError::InvalidAmount))
-    );
-    let other_asset = Address::generate(&env);
-    assert_eq!(
-        bridge.try_set_asset_daily_limit(&other_asset, &100i128, &None),
-        Err(Ok(BridgeError::AssetNotWhitelisted))
-    );
-
-    bridge.set_asset_daily_limit(&token_id, &1_000i128, &Some(0u64));
-
-    let events = env.events().all();
-    let (_contract_id, topics, _data) = &events.get(events.len() - 1).unwrap();
-    let expected: soroban_sdk::Val = "AssetDailyLimitChanged".into_val(&env);
-    assert!(topics.contains(expected));
-
-    assert_eq!(
-        bridge.try_set_asset_daily_limit(&token_id, &2_000i128, &Some(0u64)),
-        Err(Ok(BridgeError::DuplicateNonce))
-    );
-    assert_eq!(bridge.query_asset_daily_limit(&token_id), 1_000i128);
 }
 
 /********** Asset fee cap unit tests **********/
@@ -6872,6 +7724,74 @@ fn test_set_max_withdraw_per_tx_rejects_negative_limit() {
         Err(Ok(BridgeError::InvalidAmount))
     );
     assert_eq!(bridge.query_max_withdraw_per_tx(), 0i128);
+}
+
+/********** Withdraw rolling-window cap unit tests **********/
+
+// Two withdrawals that are each under the per-call cap but together exceed the
+// rolling-window cap must fail on the second call.
+#[test]
+fn test_withdraw_fees_rejects_amount_over_max_per_window() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    // Accrue 100 in fees (10_000 * 100 / 10_000).
+    mint_tokens(&env, &token_id, &user, 10_000i128);
+    bridge.fund_c_address(
+        &user,
+        &Address::generate(&env),
+        &token_id,
+        &10_000i128,
+        &None,
+        &None,
+    );
+    assert_eq!(bridge.query_accrued_fees(&token_id), 100i128);
+
+    // Per-call cap of 60, window cap of 100.
+    bridge.set_max_withdraw_per_tx(&60i128, &None);
+    bridge.set_max_withdraw_per_window(&100i128, &None);
+    assert_eq!(bridge.query_max_withdraw_per_window(), 100i128);
+
+    // First withdrawal is under both caps.
+    bridge.withdraw_fees(&token_id, &60i128, &None);
+    assert_eq!(check_balance(&env, &token_id, &fee_collector), 60i128);
+
+    // Second withdrawal is under the per-call cap but pushes the window total
+    // to 110 > 100, so it must be rejected.
+    assert_eq!(
+        bridge.try_withdraw_fees(&token_id, &50i128, &None),
+        Err(Ok(BridgeError::WithdrawExceedsLimit))
+    );
+    assert_eq!(check_balance(&env, &token_id, &fee_collector), 60i128);
+    assert_eq!(bridge.query_accrued_fees(&token_id), 40i128);
+
+    // Once the window has elapsed the counter resets and the withdrawal works.
+    advance_ledger_time(&env, env.ledger().timestamp() + 86_401);
+    bridge.withdraw_fees(&token_id, &40i128, &None);
+    assert_eq!(check_balance(&env, &token_id, &fee_collector), 100i128);
+}
+
+#[test]
+fn test_set_max_withdraw_per_window_rejects_negative_limit() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    assert_eq!(bridge.query_max_withdraw_per_window(), 0i128);
+    assert_eq!(
+        bridge.try_set_max_withdraw_per_window(&-1i128, &None),
+        Err(Ok(BridgeError::InvalidAmount))
+    );
+    assert_eq!(bridge.query_max_withdraw_per_window(), 0i128);
 }
 
 #[test]
@@ -7035,6 +7955,93 @@ fn test_clear_pending_fee_collector_cancels_handoff() {
     bridge.clear_pending_fee_collector(&None);
 
     assert_eq!(bridge.query_pending_fee_collector(), None);
+}
+
+/********** pending transfer expiry tests **********/
+
+#[test]
+fn test_accept_admin_within_window_succeeds() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    let new_admin = Address::generate(&env);
+    bridge.propose_new_admin(&new_admin, &None);
+
+    let pending = bridge.query_pending_admin().unwrap();
+    assert_eq!(pending.address, new_admin);
+    assert!(pending.expires_after_ledger > env.ledger().sequence());
+
+    advance_ledger_sequence(&env, pending.expires_after_ledger - 1);
+    bridge.accept_admin();
+
+    assert_eq!(bridge.query_admin(), new_admin);
+    assert_eq!(bridge.query_pending_admin(), None);
+}
+
+#[test]
+fn test_accept_admin_after_window_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    let new_admin = Address::generate(&env);
+    bridge.propose_new_admin(&new_admin, &None);
+
+    let pending = bridge.query_pending_admin().unwrap();
+    advance_ledger_sequence(&env, pending.expires_after_ledger);
+
+    assert_eq!(
+        bridge.try_accept_admin(),
+        Err(Ok(BridgeError::PendingTransferExpired))
+    );
+    assert_eq!(bridge.query_admin(), admin);
+}
+
+#[test]
+fn test_accept_fee_collector_within_window_succeeds() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    let new_collector = Address::generate(&env);
+    bridge.propose_new_fee_collector(&new_collector, &None);
+
+    let pending = bridge.query_pending_fee_collector().unwrap();
+    assert_eq!(pending.address, new_collector);
+
+    advance_ledger_sequence(&env, pending.expires_after_ledger - 1);
+    bridge.accept_fee_collector();
+
+    assert_eq!(bridge.query_fee_collector(), new_collector);
+    assert_eq!(bridge.query_pending_fee_collector(), None);
+}
+
+#[test]
+fn test_accept_fee_collector_after_window_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    let new_collector = Address::generate(&env);
+    bridge.propose_new_fee_collector(&new_collector, &None);
+
+    let pending = bridge.query_pending_fee_collector().unwrap();
+    advance_ledger_sequence(&env, pending.expires_after_ledger);
+
+    assert_eq!(
+        bridge.try_accept_fee_collector(),
+        Err(Ok(BridgeError::PendingTransferExpired))
+    );
+    assert_eq!(bridge.query_fee_collector(), fee_collector);
 }
 
 /********** extend_timelock_ttl tests **********/
@@ -7306,6 +8313,22 @@ fn test_verify_auth_entry_success() {
 }
 
 #[test]
+fn test_verify_auth_entry_extends_instance_ttl() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    let seq = env.ledger().sequence();
+    bridge.verify_auth_entry(&user, &0u64, &0u32, &(seq + 100));
+
+    let ttl = env.as_contract(&bridge_id, || env.storage().instance().get_ttl());
+    assert!(ttl >= MAX_ALLOWED_TTL);
+}
+
+#[test]
 fn test_verify_auth_entry_not_initialized_fails() {
     let env = Env::default();
     let (bridge_id, _) = register_all_contracts_mocked(&env);
@@ -7363,4 +8386,621 @@ fn test_set_max_withdraw_per_tx_paused() {
         bridge.try_set_max_withdraw_per_tx(&1000i128, &None),
         Err(Ok(BridgeError::ContractPaused))
     );
+}
+
+/********** extend_commitment_ttl tests **********/
+
+fn setup_commitment(env: &Env) -> (crate::OnboardingBridgeClient<'_>, Address, u64) {
+    let (admin, user, fee_collector) = create_test_users(env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(env);
+    let bridge = create_bridge_client(env, &bridge_id);
+    init_token(env, &token_id, &admin);
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    let target = Address::generate(env);
+    let id = bridge.commit_fund(
+        &user,
+        &target,
+        &token_id,
+        &BytesN::from_array(env, &[3u8; 32]),
+        &(env.ledger().timestamp() + 1_000),
+    );
+    (bridge, bridge_id, id)
+}
+
+#[test]
+fn test_extend_commitment_ttl_extends_persistent_entry() {
+    let env = Env::default();
+    let (bridge, bridge_id, id) = setup_commitment(&env);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.extend_commitment_ttl(&id, &200_000u32);
+
+    let ttl = env.as_contract(&bridge_id, || {
+        env.storage().persistent().get_ttl(&DataKey::Commitment(id))
+    });
+    assert!(ttl >= 200_000);
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "CommitmentTtlExtended"),
+        1
+    );
+}
+
+#[test]
+fn test_extend_commitment_ttl_caps_at_max_allowed_ttl() {
+    let env = Env::default();
+    let (bridge, bridge_id, id) = setup_commitment(&env);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.extend_commitment_ttl(&id, &(MAX_ALLOWED_TTL * 2));
+
+    let ttl = env.as_contract(&bridge_id, || {
+        env.storage().persistent().get_ttl(&DataKey::Commitment(id))
+    });
+    assert!(ttl >= MAX_ALLOWED_TTL);
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "CommitmentTtlExtended"),
+        1
+    );
+}
+
+#[test]
+fn test_extend_commitment_ttl_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    assert_eq!(
+        bridge.try_extend_commitment_ttl(&0u64, &200_000u32),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_extend_commitment_ttl_missing_commitment_fails() {
+    let env = Env::default();
+    let (bridge, bridge_id, _id) = setup_commitment(&env);
+
+    assert_eq!(
+        bridge.try_extend_commitment_ttl(&999u64, &200_000u32),
+        Err(Ok(BridgeError::CommitmentNotFound))
+    );
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "CommitmentTtlExtended"),
+        0
+    );
+}
+
+/********** extend_relayer_ttl tests **********/
+
+fn setup_relayer(env: &Env) -> (crate::OnboardingBridgeClient<'_>, Address, BytesN<32>) {
+    let (admin, _user, fee_collector) = create_test_users(env);
+    let (bridge_id, _) = register_all_contracts_mocked(env);
+    let bridge = create_bridge_client(env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    let pubkey = BytesN::from_array(env, &[7u8; 32]);
+    bridge.add_relayer(&pubkey, &None);
+    (bridge, bridge_id, pubkey)
+}
+
+#[test]
+fn test_extend_relayer_ttl_extends_persistent_entry() {
+    let env = Env::default();
+    let (bridge, bridge_id, pubkey) = setup_relayer(&env);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.extend_relayer_ttl(&pubkey, &200_000u32);
+
+    let ttl = env.as_contract(&bridge_id, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Relayer(pubkey.clone()))
+    });
+    assert!(ttl >= 200_000);
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "RelayerTtlExtended"),
+        1
+    );
+}
+
+#[test]
+fn test_extend_relayer_ttl_caps_at_max_allowed_ttl() {
+    let env = Env::default();
+    let (bridge, bridge_id, pubkey) = setup_relayer(&env);
+
+    env.ledger().set_sequence_number(MAX_ALLOWED_TTL - 10);
+    bridge.extend_relayer_ttl(&pubkey, &(MAX_ALLOWED_TTL * 2));
+
+    let ttl = env.as_contract(&bridge_id, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::Relayer(pubkey.clone()))
+    });
+    assert!(ttl >= MAX_ALLOWED_TTL);
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "RelayerTtlExtended"),
+        1
+    );
+}
+
+#[test]
+fn test_extend_relayer_ttl_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    assert_eq!(
+        bridge.try_extend_relayer_ttl(&BytesN::from_array(&env, &[7u8; 32]), &200_000u32),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_extend_relayer_ttl_unknown_relayer_fails() {
+    let env = Env::default();
+    let (bridge, bridge_id, _pubkey) = setup_relayer(&env);
+
+    assert_eq!(
+        bridge.try_extend_relayer_ttl(&BytesN::from_array(&env, &[9u8; 32]), &200_000u32),
+        Err(Ok(BridgeError::NotRelayer))
+    );
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "RelayerTtlExtended"),
+        0
+    );
+}
+
+/********** cancel_upgrade tests **********/
+
+#[test]
+fn test_cancel_upgrade_clears_pending_and_blocks_execute() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    let wasm_hash = BytesN::from_array(&env, &[1u8; 32]);
+    let executable_after_ledger = bridge.schedule_upgrade(&wasm_hash, &None);
+    assert!(bridge.query_pending_upgrade().is_some());
+
+    bridge.cancel_upgrade(&None);
+    assert_eq!(bridge.query_pending_upgrade(), None);
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "UpgradeCancelled"),
+        1
+    );
+
+    advance_ledger_sequence(&env, executable_after_ledger);
+    assert_eq!(
+        bridge.try_execute_upgrade(&wasm_hash, &None),
+        Err(Ok(BridgeError::UpgradeNotScheduled))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    assert_eq!(
+        bridge.try_cancel_upgrade(&None),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_nothing_pending_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    assert_eq!(
+        bridge.try_cancel_upgrade(&None),
+        Err(Ok(BridgeError::UpgradeNotScheduled))
+    );
+}
+
+#[test]
+fn test_cancel_upgrade_duplicate_nonce_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    bridge.schedule_upgrade(&BytesN::from_array(&env, &[1u8; 32]), &None);
+
+    // The admin's nonce is still 0; passing 1 must be rejected.
+    assert_eq!(
+        bridge.try_cancel_upgrade(&Some(1u64)),
+        Err(Ok(BridgeError::DuplicateNonce))
+    );
+    assert!(bridge.query_pending_upgrade().is_some());
+}
+
+#[test]
+fn test_cancel_upgrade_twice_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    bridge.schedule_upgrade(&BytesN::from_array(&env, &[1u8; 32]), &None);
+
+    bridge.cancel_upgrade(&None);
+    assert_eq!(
+        bridge.try_cancel_upgrade(&None),
+        Err(Ok(BridgeError::UpgradeNotScheduled))
+    );
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "UpgradeCancelled"),
+        1
+    );
+}
+
+/********** try_accept_fee_collector tests **********/
+
+#[test]
+fn test_try_accept_fee_collector_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    assert_eq!(
+        bridge.try_accept_fee_collector(),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_try_accept_fee_collector_nothing_pending_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    assert_eq!(
+        bridge.try_accept_fee_collector(),
+        Err(Ok(BridgeError::Unauthorized))
+    );
+}
+
+#[test]
+fn test_try_accept_fee_collector_wrong_signer_rejected() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+
+    let new_collector = Address::generate(&env);
+    bridge.propose_new_fee_collector(&new_collector, &None);
+
+    // Drop the mocked auths so the pending collector's require_auth() fails.
+    use soroban_sdk::xdr::SorobanAuthorizationEntry;
+    env.set_auths(&[] as &[SorobanAuthorizationEntry]);
+
+    assert!(bridge.try_accept_fee_collector().is_err());
+    assert_eq!(bridge.query_fee_collector(), fee_collector);
+}
+
+/********** initialize_with_wasm_hash tests **********/
+
+#[test]
+fn test_initialize_with_wasm_hash_stores_hash_and_rejects_second_call() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    let wasm_hash = BytesN::from_array(&env, &[0x11u8; 32]);
+    bridge.initialize_with_wasm_hash(&admin, &fee_collector, &100u32, &None, &wasm_hash);
+
+    assert_eq!(bridge.query_fee_bps(), 100u32);
+    assert_eq!(bridge.query_admin(), admin);
+
+    // A second initialization must be rejected.
+    assert_eq!(
+        bridge.try_initialize_with_wasm_hash(&admin, &fee_collector, &100u32, &None, &wasm_hash),
+        Err(Ok(BridgeError::AlreadyInitialized))
+    );
+}
+
+#[test]
+fn test_initialize_with_wasm_hash_rejects_fee_too_high() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    let wasm_hash = BytesN::from_array(&env, &[0x11u8; 32]);
+    assert_eq!(
+        bridge.try_initialize_with_wasm_hash(&admin, &fee_collector, &10_001u32, &None, &wasm_hash),
+        Err(Ok(BridgeError::FeeTooHigh))
+    );
+}
+
+#[test]
+fn test_upgrade_after_initialize_with_wasm_hash_emits_stored_old_hash() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    let stored_hash = BytesN::from_array(&env, &[0x22u8; 32]);
+    bridge.initialize_with_wasm_hash(&admin, &fee_collector, &50u32, &None, &stored_hash);
+
+    // Uploading a real compiled wasm costs far more than the default test
+    // budget allows; lift the limit so the test exercises logic, not gas.
+    env.cost_estimate().budget().reset_unlimited();
+    let wasm_bytes = Bytes::from_slice(&env, V2_WASM);
+    let new_hash: BytesN<32> = env.deployer().upload_contract_wasm(wasm_bytes);
+
+    bridge.upgrade(&new_hash, &None);
+
+    let mut found = false;
+    for event in env.events().all().iter() {
+        let (cid, topics, data) = event;
+        if cid != bridge_id || topics.is_empty() {
+            continue;
+        }
+        let topic: soroban_sdk::Symbol = topics.get(0).unwrap().into_val(&env);
+        if topic == soroban_sdk::Symbol::new(&env, "ContractUpgraded") {
+            let (old_hash, emitted_new_hash, _admin): (BytesN<32>, BytesN<32>, Address) =
+                data.into_val(&env);
+            assert_eq!(old_hash, stored_hash);
+            assert_eq!(emitted_new_hash, new_hash);
+            found = true;
+        }
+    }
+    assert!(found, "ContractUpgraded event not emitted");
+}
+
+/********** query_fee_tiers tests **********/
+
+#[test]
+fn test_query_fee_tiers_default_uses_current_fee_bps() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+
+    let tiers = bridge.query_fee_tiers();
+    assert_eq!(tiers.len(), 1);
+    let tier = tiers.get(0).unwrap();
+    assert_eq!(tier.min_volume, 0);
+    assert_eq!(tier.max_volume, i128::MAX);
+    assert_eq!(tier.fee_bps, 100u32);
+
+    // The synthetic default tier tracks the global fee rate.
+    bridge.set_fee_bps(&250u32, &None);
+    let tiers = bridge.query_fee_tiers();
+    assert_eq!(tiers.get(0).unwrap().fee_bps, 250u32);
+}
+
+#[test]
+fn test_query_fee_tiers_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    assert_eq!(
+        bridge.try_query_fee_tiers(),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+/********** query_loyalty_token tests **********/
+
+#[test]
+fn test_query_loyalty_token_returns_configured_values() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.set_loyalty_token(&token_id, &25i128, &None);
+
+    assert_eq!(bridge.query_loyalty_token(), (token_id, 25i128));
+}
+
+#[test]
+fn test_query_loyalty_token_not_set_fails() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+
+    assert_eq!(
+        bridge.try_query_loyalty_token(),
+        Err(Ok(BridgeError::LoyaltyTokenNotSet))
+    );
+}
+
+/********** query_is_pool_whitelisted tests **********/
+
+#[test]
+fn test_query_is_pool_whitelisted_reflects_add_and_remove() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    let pool = Address::generate(&env);
+
+    assert!(!bridge.query_is_pool_whitelisted(&pool));
+    bridge.add_swap_pool(&pool, &None);
+    assert!(bridge.query_is_pool_whitelisted(&pool));
+    bridge.remove_swap_pool(&pool, &None);
+    assert!(!bridge.query_is_pool_whitelisted(&pool));
+}
+
+#[test]
+fn test_query_is_pool_whitelisted_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    let pool = Address::generate(&env);
+
+    assert_eq!(
+        bridge.try_query_is_pool_whitelisted(&pool),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+/********** query_source_daily_limit tests **********/
+
+#[test]
+fn test_query_source_daily_limit_returns_configured_limit() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    assert_eq!(bridge.query_source_daily_limit(&user, &token_id), 0i128);
+    bridge.set_source_daily_limit(&user, &token_id, &5_000i128, &None);
+    assert_eq!(bridge.query_source_daily_limit(&user, &token_id), 5_000i128);
+}
+
+#[test]
+fn test_query_source_daily_limit_not_initialized_fails() {
+    let env = Env::default();
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    let user = Address::generate(&env);
+
+    assert_eq!(
+        bridge.try_query_source_daily_limit(&user, &token_id),
+        Err(Ok(BridgeError::NotInitialized))
+    );
+}
+
+/********** auth nonce query tests **********/
+
+#[test]
+fn test_query_auth_nonce_advances_after_verify_auth_entry() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+
+    let seq = env.ledger().sequence();
+    assert_eq!(bridge.query_auth_nonce(&user), 0u64);
+    assert!(!bridge.query_auth_nonce_used(&user, &0u64));
+
+    bridge.verify_auth_entry(&user, &0u64, &seq, &(seq + 100));
+
+    assert_eq!(bridge.query_auth_nonce(&user), 1u64);
+    assert!(bridge.query_auth_nonce_used(&user, &0u64));
+    assert!(!bridge.query_auth_nonce_used(&user, &1u64));
+}
+
+#[test]
+fn test_verify_auth_entry_rejects_out_of_window_nonce() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+
+    let seq = env.ledger().sequence();
+    assert_eq!(
+        bridge.try_verify_auth_entry(&user, &0u64, &(seq + 10), &(seq + 20)),
+        Err(Ok(BridgeError::AuthNonceExpired))
+    );
+    // Nothing was consumed by the failed call.
+    assert_eq!(bridge.query_auth_nonce(&user), 0u64);
+    assert!(!bridge.query_auth_nonce_used(&user, &0u64));
+}
+
+/********** meta-tx nonce query tests **********/
+
+#[test]
+fn test_query_meta_tx_nonce_used_after_execute_meta_fund() {
+    let env = Env::default();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    let network_id = env.ledger().network_id();
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+    mint_tokens(&env, &token_id, &user, 1000i128);
+
+    let target = Address::generate(&env);
+
+    let seed = [0x42u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pubkey = BytesN::from_array(&env, signing_key.verifying_key().as_bytes());
+    bridge.register_meta_signer(&user, &pubkey);
+
+    let amount: i128 = 500;
+    let nonce: u64 = 0;
+    let deadline: u64 = 2_000_000;
+
+    let payload_hash = build_meta_fund_payload_hash(
+        &env,
+        &bridge_id,
+        &network_id,
+        &user,
+        &target,
+        &token_id,
+        amount,
+        nonce,
+        deadline,
+    );
+    let signature = sign_meta_fund_payload(&env, &signing_key, &payload_hash);
+
+    let params = MetaFundParams {
+        network_id: network_id.clone(),
+        source: user.clone(),
+        target,
+        asset: token_id.clone(),
+        amount,
+        nonce,
+        deadline,
+    };
+
+    assert!(!bridge.query_meta_tx_nonce_used(&user, &nonce));
+
+    soroban_sdk::token::Client::new(&env, &token_id).approve(&user, &bridge_id, &amount, &100u32);
+    bridge.execute_meta_fund(&params, &pubkey, &signature);
+
+    assert!(bridge.query_meta_tx_nonce_used(&user, &nonce));
+    assert!(!bridge.query_meta_tx_nonce_used(&user, &(nonce + 1)));
+}
+
+#[test]
+fn test_query_meta_tx_nonce_used_false_for_unknown_source() {
+    let env = Env::default();
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    let unknown = Address::generate(&env);
+
+    assert!(!bridge.query_meta_tx_nonce_used(&unknown, &7u64));
 }

@@ -38,6 +38,10 @@ import {
   PaginationOptions,
   CostEstimate,
   TimelockEntry,
+  CalculatedFee,
+  EffectiveFee,
+  TtlConfig,
+  CrosschainReserveOptions,
 } from './types';
 import {
   type ObservabilityHooks,
@@ -66,7 +70,13 @@ export const BATCH_TX_LIMIT = 100;
  * `BridgeConfig.baseReserveStroops` if the network uses a different value.
  */
 export const BASE_RESERVE_STROOPS = 5_000_000;
-import { assertAccountAddress, assertAddress, assertContractAddress, assertRelayerPubkey } from './validate';
+import {
+  assertAccountAddress,
+  assertAddress,
+  assertContractAddress,
+  assertRelayerPubkey,
+  assertSingleHopSwapRoute,
+} from './validate';
 import { withRpcRetry } from './retry';
 import { toScVals, buildSimulationTx as buildSharedSimTx } from './encoding';
 import {
@@ -114,6 +124,99 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
     amountBytes,
     nonceBytes,
   ])).digest('hex');
+}
+
+const MAX_I128 = (1n << 127n) - 1n;
+const MAX_U64 = (1n << 64n) - 1n;
+
+function sha256(data: Buffer | string): Buffer {
+  return createHash('sha256').update(data).digest();
+}
+
+/**
+ * Compute the 32-byte payload hash that `execute_meta_fund` verifies.
+ *
+ * Mirrors the contract byte-for-byte:
+ *
+ * ```text
+ * sha256("meta_fund" || network_id || sha256(contract_strkey) ||
+ *        sha256(source_strkey) || sha256(target_strkey) || sha256(asset_strkey) ||
+ *        amount_be16 || nonce_be8 || deadline_be8)
+ * ```
+ *
+ * `params.networkId` must be the hex SHA-256 of the network passphrase
+ * (what `env.ledger().network_id()` returns on-chain).
+ *
+ * @param params     - The meta-fund parameters the user is signing.
+ * @param contractId - The bridge contract's C-address.
+ * @returns The 32-byte payload hash.
+ */
+export function computeMetaFundPayload(params: MetaFundParams, contractId: string): Buffer {
+  if (!/^[0-9a-fA-F]{64}$/.test(params.networkId ?? '')) {
+    throw new Error('networkId must be a 32-byte hex string');
+  }
+  const amount = BigInt(params.amount);
+  const nonce = BigInt(params.nonce);
+  const deadline = BigInt(params.deadline);
+  if (amount <= 0n || amount > MAX_I128) throw new Error('amount must fit a positive i128');
+  if (nonce < 0n || nonce > MAX_U64) throw new Error('nonce must fit a u64');
+  if (deadline < 0n || deadline > MAX_U64) throw new Error('deadline must fit a u64');
+
+  const amountBytes = Buffer.alloc(16);
+  amountBytes.writeBigUInt64BE(amount >> 64n, 0);
+  amountBytes.writeBigUInt64BE(amount & MAX_U64, 8);
+  const nonceBytes = Buffer.alloc(8);
+  nonceBytes.writeBigUInt64BE(nonce);
+  const deadlineBytes = Buffer.alloc(8);
+  deadlineBytes.writeBigUInt64BE(deadline);
+
+  return sha256(Buffer.concat([
+    Buffer.from('meta_fund'),
+    Buffer.from(params.networkId, 'hex'),
+    sha256(contractId),
+    sha256(params.source),
+    sha256(params.target),
+    sha256(params.asset),
+    amountBytes,
+    nonceBytes,
+    deadlineBytes,
+  ]));
+}
+
+/** Result of {@link signMetaFund}; spread it into `executeMetaFund` options. */
+export interface SignedMetaFund {
+  /** Hex of the 32-byte payload hash that was signed. */
+  payloadHash: string;
+  /** Hex of the signer's 32-byte Ed25519 public key. */
+  pubkey: string;
+  /** Hex of the 64-byte Ed25519 signature. */
+  signature: string;
+}
+
+/**
+ * Sign a meta-fund request with the source's Ed25519 key.
+ *
+ * The returned `pubkey` must already be registered for `params.source`
+ * via {@link OnboardingBridgeSDK.registerMetaSigner}, or the contract rejects
+ * the call with `MetaTxPubkeySourceMismatch`.
+ *
+ * @example
+ * ```ts
+ * const { pubkey, signature } = signMetaFund(params, contractId, userKeypair);
+ * await sdk.executeMetaFund({ params, pubkey, signature }, relayerKeypair);
+ * ```
+ */
+export function signMetaFund(
+  params: MetaFundParams,
+  contractId: string,
+  keypair: Keypair,
+): SignedMetaFund {
+  const payloadHash = computeMetaFundPayload(params, contractId);
+  return {
+    payloadHash: payloadHash.toString('hex'),
+    pubkey: Buffer.from(keypair.rawPublicKey()).toString('hex'),
+    signature: Buffer.from(keypair.sign(payloadHash)).toString('hex'),
+  };
 }
 
 /**
@@ -553,6 +656,84 @@ export class OnboardingBridgeSDK {
   }
 
   /**
+   * Cancel an unrevealed commitment and remove its persistent entry.
+   *
+   * Calls `cancel_commitment(commitment_id: u64)`. Only the commitment's
+   * `source` can cancel (the contract calls `source.require_auth()`), so
+   * `sourceKeypair` must be that account. Cancelling is allowed after the
+   * reveal deadline, which is how an expired (`CommitmentExpired`) commitment
+   * gets cleaned up.
+   *
+   * Contract errors: `CommitmentNotFound` (#30) if the id does not exist,
+   * `CommitmentAlreadyRevealed` (#31) if it was already revealed.
+   *
+   * @param commitmentId  - ID returned by {@link commitFundAndWait}.
+   * @param sourceKeypair - Keypair of the account that created the commitment.
+   */
+  async cancelCommitment(
+    commitmentId: string | number | bigint,
+    sourceKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'cancelCommitment',
+      { commitmentId },
+      async () => {
+        try {
+          const id = BigInt(commitmentId);
+          if (id < 0n || id > MAX_U64) throw new Error('commitmentId must fit a u64');
+
+          const sourceAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: sourceKeypair.publicKey() },
+            () => this.provider.getAccount(sourceKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(sourceAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'cancel_commitment',
+                nativeToScVal(id, { type: 'u64' }),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'cancel_commitment' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(sourceKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'cancel_commitment' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
    * Create a timelocked funding entry for a C-address.
    *
    * Transfers `options.amount` of `options.asset` from `source` into the bridge
@@ -735,26 +916,22 @@ export class OnboardingBridgeSDK {
   /**
    * Query a timelocked funding entry by ID.
    */
-  async queryTimelocked(id: number): Promise<TimelockEntry | null> {
-    const account = new Account('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', '0');
-    const tx = new TransactionBuilder(account, {
-      fee: '100',
-      networkPassphrase: this.networkPassphrase,
-    })
-      .addOperation(
-        this.contract.call(
-          'query_timelocked',
-          nativeToScVal(BigInt(id), { type: 'u64' }),
-        ),
-      )
-      .setTimeout(this.config.timeout ?? 30)
-      .build();
+  async queryTimelocked(id: string | number | bigint): Promise<TimelockEntry | null> {
+    const tx = this.buildSimulationTxWithScVals('query_timelocked', [
+      nativeToScVal(BigInt(id), { type: 'u64' }),
+    ]);
 
-    const result = await this.provider.simulateTransaction(
-      tx,
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_timelocked' },
+      () => this.provider.simulateTransaction(tx),
     );
 
     if ('error' in result && result.error) {
+      if (/Error\(Contract,\s*#?19\)/.test(result.error)) {
+        return null;
+      }
       throw new Error(`Failed to query timelocked entry: ${result.error}`);
     }
 
@@ -778,8 +955,13 @@ export class OnboardingBridgeSDK {
    *
    * Calls `fund_c_address_with_swap` on the bridge contract which:
    * 1. Pulls `sourceAmount` of `sourceAsset` from `source`.
-   * 2. Routes it through the DEX pools in `swapRoute`.
+   * 2. Swaps it through the single DEX pool in `swapRoute`. The contract only
+   *    supports single-hop swaps: `swapRoute` must contain exactly one
+   *    whitelisted pool, and any other length is rejected here, before any RPC
+   *    call, instead of failing on-chain with `MultiHopNotSupported` (#43).
    * 3. Deducts the fee in `targetAsset` and forwards the net to `target`.
+   * 4. Reverts with `SlippageExceeded` if that post-fee net amount is below
+   *    `minTargetAmount`.
    *
    * @example
    * ```ts
@@ -820,6 +1002,7 @@ export class OnboardingBridgeSDK {
           assertContractAddress(options.target, 'target');
           assertContractAddress(options.sourceAsset, 'sourceAsset');
           assertContractAddress(options.targetAsset, 'targetAsset');
+          assertSingleHopSwapRoute(options.swapRoute);
           options.swapRoute.forEach((p, i) => assertContractAddress(p, `swapRoute[${i}]`));
 
           const sourceAccount = await withRpcHook(
@@ -978,6 +1161,13 @@ export class OnboardingBridgeSDK {
           ? xdr.ScVal.scvVoid()
           : nativeToScVal(BigInt(options.deadline), { type: 'u64' });
 
+        // One Account object is reused for every chunk. TransactionBuilder.build()
+        // increments its sequence number, so chunk N+1 gets the next sequence
+        // even though chunk N has not landed in the ledger yet. Re-reading the
+        // account per chunk would return the same on-ledger sequence for every
+        // chunk and Core would reject chunks 2..N with txBAD_SEQ (#1123).
+        let sourceAccount: Account | undefined;
+
         // Split targets/amounts into chunks of at most BATCH_TX_LIMIT.
         for (let offset = 0; offset < total; offset += BATCH_TX_LIMIT) {
           const chunkTargets = options.targets.slice(offset, offset + BATCH_TX_LIMIT);
@@ -991,12 +1181,14 @@ export class OnboardingBridgeSDK {
 
           let result: TransactionResult;
           try {
-            const sourceAccount = await withRpcHook(
-              this.hooks,
-              'getAccount',
-              { address: options.source },
-              () => this.provider.getAccount(options.source),
-            );
+            if (!sourceAccount) {
+              sourceAccount = await withRpcHook(
+                this.hooks,
+                'getAccount',
+                { address: options.source },
+                () => this.provider.getAccount(options.source),
+              );
+            }
 
             const tx = new TransactionBuilder(sourceAccount, {
               fee: BASE_FEE,
@@ -1045,6 +1237,10 @@ export class OnboardingBridgeSDK {
             };
           }
 
+          // A chunk that was not accepted did not consume its sequence number;
+          // re-read the account so the next chunk starts from the ledger value.
+          if (result.status === 'failed') sourceAccount = undefined;
+
           results.push(result);
           completed += chunkTargets.length;
 
@@ -1070,11 +1266,7 @@ export class OnboardingBridgeSDK {
             }
 
             try {
-              let confirmation = await this.provider.getTransaction(result.hash);
-              while (confirmation.status === 'NOT_FOUND') {
-                await new Promise((resolve) => setTimeout(resolve, 1_000));
-                confirmation = await this.provider.getTransaction(result.hash);
-              }
+              const confirmation = await this.pollTransaction(result.hash, 'batch_fund_c_addresses');
 
               if (confirmation.status === 'FAILED') {
                 results[results.length - 1] = {
@@ -1133,8 +1325,11 @@ export class OnboardingBridgeSDK {
    * @example
    * ```ts
    * const balance = await sdk.getFeeBalance('CD...usdc');
+   * const maxPerTx = await sdk.queryMaxWithdrawPerTx();
+   * const amount  = maxPerTx !== '0' && BigInt(balance) > BigInt(maxPerTx)
+   *   ? maxPerTx : balance;
    * const result  = await sdk.withdrawFees(
-   *   { asset: 'CD...usdc', amount: balance },
+   *   { asset: 'CD...usdc', amount },
    *   feeCollectorKeypair,
    * );
    * ```
@@ -1208,7 +1403,9 @@ export class OnboardingBridgeSDK {
    * Reclaim tokens accidentally sent directly to the bridge contract address.
    *
    * Admin only.  This is an emergency recovery tool — it moves the contract's
-   * raw token balance (minus any accrued fees for that asset) to `options.to`.
+   * reclaimable token balance to `options.to`. The reclaimable amount is the
+   * contract's raw token balance minus accrued fees for that asset, minus any
+   * funds locked in active timelocks, and minus the cross-chain reserve.
    *
    * @param options     - Asset, amount, and destination address.
    * @param adminKeypair - Keypair of the admin account.
@@ -1236,7 +1433,7 @@ export class OnboardingBridgeSDK {
       async () => {
         try {
           assertContractAddress(options.asset, 'asset');
-          assertAccountAddress(options.to, 'to');
+          assertAddress(options.to, 'to');
           const adminAccount = await withRpcHook(
             this.hooks,
             'getAccount',
@@ -1320,8 +1517,195 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get fee: ${result.error}`);
     }
 
+    const scVal = this.requireRetval(result, 'query_fee_bps');
+    return Number(scValToNative(scVal));
+  }
+
+  /**
+   * Get the current sequential nonce for `address`.
+   *
+   * The returned value is the next nonce that must be passed to succeed when
+   * the caller opts into nonce checking. Addresses that never used a nonce
+   * return `0`.
+   *
+   * @param address - The G- or C-address whose nonce is queried.
+   * @returns The current nonce as a `number`.
+   *
+   * @throws {Error} On invalid address, RPC failure or contract error.
+   */
+  async getNonce(address: string): Promise<number> {
+    assertAddress(address, 'address');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_nonce' },
+      () =>
+        this.provider.simulateTransaction(
+          this.buildSimulationTx('query_nonce', [new Address(address)]),
+        ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get nonce: ${result.error}`);
+    }
+
     const scVal = (result as any).results?.[0]?.retval;
     return scVal ? Number(scValToNative(scVal)) : 0;
+  }
+
+  /**
+   * Simulate the fee and net amount for `amount` at the current global fee
+   * rate (ignores per-asset caps and volume tiers).
+   *
+   * @param amount - The hypothetical gross transfer amount.
+   * @returns `{ fee, net }` decoded from the contract's `(i128, i128)` tuple.
+   *
+   * @throws {Error} On RPC failure or contract error.
+   */
+  async calculateFee(amount: string | number | bigint): Promise<CalculatedFee> {
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_calculate_fee' },
+      () =>
+        this.provider.simulateTransaction(
+          this.buildSimulationTxWithScVals('query_calculate_fee', [
+            nativeToScVal(BigInt(amount), { type: 'i128' }),
+          ]),
+        ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to calculate fee: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    const [fee, net] = scVal ? (scValToNative(scVal) as [bigint, bigint]) : [0n, 0n];
+    return { fee: BigInt(fee), net: BigInt(net) };
+  }
+
+  /**
+   * Resolve the real effective fee for a `(source, asset, amount)` combination,
+   * applying the global rate, volume tiers and the per-asset fee cap.
+   *
+   * @returns `{ effectiveFeeBps, fee, net }` decoded from the contract's
+   * `(u32, i128, i128)` tuple.
+   *
+   * @throws {Error} On invalid address, RPC failure or contract error.
+   */
+  async getEffectiveFee(
+    source: string,
+    asset: string,
+    amount: string | number | bigint,
+  ): Promise<EffectiveFee> {
+    assertAddress(source, 'source');
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_effective_fee' },
+      () =>
+        this.provider.simulateTransaction(
+          this.buildSimulationTxWithScVals('query_effective_fee', [
+            new Address(source).toScVal(),
+            new Address(asset).toScVal(),
+            nativeToScVal(BigInt(amount), { type: 'i128' }),
+          ]),
+        ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get effective fee: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    const [bps, fee, net] = scVal
+      ? (scValToNative(scVal) as [number, bigint, bigint])
+      : [0, 0n, 0n];
+    return {
+      effectiveFeeBps: Number(bps),
+      fee: BigInt(fee),
+      net: BigInt(net),
+    };
+  }
+
+  /**
+   * Get the cumulative net amount of `asset` delivered to recipients.
+   *
+   * @param asset - The token contract address.
+   * @returns The total bridged amount as a `bigint`.
+   *
+   * @throws {Error} On invalid address, RPC failure or contract error.
+   */
+  async getTotalBridged(asset: string): Promise<bigint> {
+    return this.queryAssetTotal('query_total_bridged', asset, 'total bridged');
+  }
+
+  /**
+   * Get the cumulative gross fees collected for `asset` since deployment.
+   *
+   * @param asset - The token contract address.
+   * @returns The total fees collected as a `bigint`.
+   *
+   * @throws {Error} On invalid address, RPC failure or contract error.
+   */
+  async getTotalFeesCollected(asset: string): Promise<bigint> {
+    return this.queryAssetTotal(
+      'query_total_fees_collected',
+      asset,
+      'total fees collected',
+    );
+  }
+
+  /**
+   * Get the configured minimum transfer amount.
+   *
+   * @returns The minimum amount as a `bigint` (`0` when no minimum is set).
+   *
+   * @throws {Error} On RPC failure or contract error.
+   */
+  async getMinimumAmount(): Promise<bigint> {
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_minimum_amount' },
+      () =>
+        this.provider.simulateTransaction(
+          this.buildSimulationTx('query_minimum_amount', []),
+        ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get minimum amount: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? BigInt(scValToNative(scVal)) : 0n;
+  }
+
+  /** Shared single-`i128` asset query used by the totals wrappers. */
+  private async queryAssetTotal(
+    method: string,
+    asset: string,
+    label: string,
+  ): Promise<bigint> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: method },
+      () =>
+        this.provider.simulateTransaction(
+          this.buildSimulationTx(method, [new Address(asset)]),
+        ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get ${label}: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? BigInt(scValToNative(scVal)) : 0n;
   }
 
   async queryReferralRate(): Promise<number> {
@@ -1336,8 +1720,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get referral rate: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? Number(scValToNative(scVal)) : 0;
+    const scVal = this.requireRetval(result, 'query_referral_rate');
+    return Number(scValToNative(scVal));
   }
 
   /**
@@ -1367,8 +1751,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get fee collector: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? scValToNative(scVal).toString() : '';
+    const scVal = this.requireRetval(result, 'query_fee_collector');
+    return scValToNative(scVal).toString();
   }
 
   /**
@@ -1399,8 +1783,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get admin: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? scValToNative(scVal).toString() : '';
+    const scVal = this.requireRetval(result, 'query_admin');
+    return scValToNative(scVal).toString();
   }
 
   /**
@@ -1424,7 +1808,7 @@ export class OnboardingBridgeSDK {
     cAddress: string,
     asset: string,
   ): Promise<string> {
-    assertContractAddress(cAddress, 'cAddress');
+    assertAddress(cAddress, 'cAddress');
     assertContractAddress(asset, 'asset');
     const result = await withRpcHook(
       this.hooks,
@@ -1437,8 +1821,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get balance: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? scValToNative(scVal).toString() : '0';
+    const scVal = this.requireRetval(result, 'query_balance');
+    return scValToNative(scVal).toString();
   }
 
   async queryCommitment(id: string | number | bigint): Promise<CommitmentEntry | null> {
@@ -1455,6 +1839,9 @@ export class OnboardingBridgeSDK {
     );
 
     if ('error' in result && result.error) {
+      if (/Error\(Contract,\s*#?30\)/.test(result.error)) {
+        return null;
+      }
       throw new Error(`Failed to get commitment: ${result.error}`);
     }
 
@@ -1482,6 +1869,47 @@ export class OnboardingBridgeSDK {
 
     const [token, amount] = scValToNative(scVal) as [string, bigint | number | string];
     return { token, amount_per_fund: amount.toString() };
+  }
+
+  /**
+   * Returns `true` once the contract has been emergency-migrated and is
+   * therefore deactivated.
+   */
+  async queryIsDeactivated(): Promise<boolean> {
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_is_deactivated' },
+      () => this.provider.simulateTransaction(this.buildSimulationTx('query_is_deactivated', [])),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get deactivated state: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? Boolean(scValToNative(scVal)) : false;
+  }
+
+  /**
+   * Returns the address the contract was emergency-migrated to, if any.
+   */
+  async queryMigratedTo(): Promise<string | null> {
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_migrated_to' },
+      () => this.provider.simulateTransaction(this.buildSimulationTx('query_migrated_to', [])),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get migrated-to address: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    if (!scVal) return null;
+    const native = scValToNative(scVal);
+    return native ? native.toString() : null;
   }
 
   async queryFeeTiers(): Promise<FeeTier[]> {
@@ -1552,8 +1980,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get fee balance: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? scValToNative(scVal).toString() : '0';
+    const scVal = this.requireRetval(result, 'query_accrued_fees');
+    return scValToNative(scVal).toString();
   }
 
   /**
@@ -1577,8 +2005,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to get contract balance: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? scValToNative(scVal).toString() : '0';
+    const scVal = this.requireRetval(result, 'query_contract_balance');
+    return scValToNative(scVal).toString();
   }
 
   /**
@@ -1658,8 +2086,8 @@ export class OnboardingBridgeSDK {
       throw new Error(`Failed to check initialization: ${result.error}`);
     }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? Boolean(scValToNative(scVal)) : false;
+    const scVal = this.requireRetval(result, 'query_is_initialized');
+    return Boolean(scValToNative(scVal));
   }
 
   /**
@@ -2121,6 +2549,10 @@ export class OnboardingBridgeSDK {
    * {@link acceptAdmin}) before the role is moved — `setAdmin` transfers
    * control immediately and unrecoverably if the new key is unusable.
    *
+   * Until it is accepted, the proposal can be withdrawn with
+   * {@link clearPendingAdmin}, for example after proposing a mistyped or
+   * compromised address.
+   *
    * @param newAdmin     - G-address of the proposed admin.
    * @param adminKeypair - Keypair of the current admin account.
    *
@@ -2295,7 +2727,11 @@ export class OnboardingBridgeSDK {
     const scVal = (result as any).results?.[0]?.retval;
     if (!scVal) return null;
     const native = scValToNative(scVal);
-    return native ? native.toString() : null;
+    if (!native) return null;
+    // The contract stores `{ address, expires_after_ledger }`; older
+    // deployments returned the bare address.
+    const address = native.address ?? native;
+    return address ? address.toString() : null;
   }
 
   /**
@@ -2304,6 +2740,9 @@ export class OnboardingBridgeSDK {
    * This two-step path is preferred over `setFeeCollector` for normal
    * operations because it proves the proposed collector controls the key
    * (via {@link acceptFeeCollector}) before the role is moved.
+   *
+   * Until it is accepted, the proposal can be withdrawn with
+   * {@link clearPendingFeeCollector}.
    *
    * @param newCollector - G-address of the proposed fee collector.
    * @param adminKeypair - Keypair of the admin account.
@@ -2480,7 +2919,62 @@ export class OnboardingBridgeSDK {
     const scVal = (result as any).results?.[0]?.retval;
     if (!scVal) return null;
     const native = scValToNative(scVal);
-    return native ? native.toString() : null;
+    if (!native) return null;
+    // The contract stores `{ address, expires_after_ledger }`; older
+    // deployments returned the bare address.
+    const address = native.address ?? native;
+    return address ? address.toString() : null;
+  }
+
+  /**
+   * Get the pending fee-collector proposal, including its expiry ledger.
+   *
+   * @returns The pending collector's G-address and the ledger sequence after
+   *          which the proposal can no longer be accepted, or `null` if there
+   *          is no pending handover.
+   *
+   * @throws {Error} On RPC failure.
+   */
+  async getPendingFeeCollectorProposal(): Promise<PendingTransfer | null> {
+    return this.getPendingTransfer('query_pending_fee_collector', 'fee collector');
+  }
+
+  /**
+   * Cancel a pending admin handover (`clear_pending_admin`). Admin only.
+   *
+   * Use this when {@link proposeNewAdmin} named the wrong address: until it
+   * is cleared, the proposed address can still call `accept_admin`.
+   *
+   * @param adminKeypair - Keypair of the current admin.
+   * @param nonce        - Optional sequential admin nonce (`void` when omitted).
+   */
+  async clearPendingAdmin(
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitAdminCall('clearPendingAdmin', 'clear_pending_admin', adminKeypair, { nonce }, () => [
+      this.optionalNonceToScVal(nonce),
+    ]);
+  }
+
+  /**
+   * Cancel a pending fee-collector handover (`clear_pending_fee_collector`).
+   * Admin only.
+   *
+   * @param adminKeypair - Keypair of the current admin.
+   * @param nonce        - Optional sequential admin nonce (`void` when omitted).
+   */
+  async clearPendingFeeCollector(
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitAdminCall(
+      'clearPendingFeeCollector',
+      'clear_pending_fee_collector',
+      adminKeypair,
+      { nonce },
+      () => [this.optionalNonceToScVal(nonce)],
+    );
   }
 
   /**
@@ -2659,7 +3153,12 @@ export class OnboardingBridgeSDK {
 
   async queryPendingUpgrade(): Promise<PendingUpgrade | null> {
     const tx = this.buildSimulationTx('query_pending_upgrade', []);
-    const result = await this.provider.simulateTransaction(tx);
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_pending_upgrade' },
+      () => this.provider.simulateTransaction(tx),
+    );
     if ('error' in result && result.error) {
       throw new Error(`Failed to query pending upgrade: ${result.error}`);
     }
@@ -2683,6 +3182,25 @@ export class OnboardingBridgeSDK {
     };
   }
 
+  /**
+   * Submit a user-signed meta-fund as a relayer.
+   *
+   * The call only succeeds once these hold:
+   * 1. **Registered signer**: `options.pubkey` is the key `params.source`
+   *    bound with {@link registerMetaSigner}. Otherwise the contract returns
+   *    `MetaTxPubkeySourceMismatch` (#49).
+   * 2. **Allowance**: `params.source` has approved the bridge contract on
+   *    `params.asset` for at least `params.amount` (token `approve(source,
+   *    bridgeContractId, amount, expirationLedger)`). The bridge pulls funds with
+   *    `transfer_from`, so the relayer's transaction carries no auth from the
+   *    source.
+   * 3. **Signature**: `options.signature` signs the payload from
+   *    {@link computeMetaFundPayload}. {@link signMetaFund} produces
+   *    `pubkey` and `signature` together.
+   * 4. `params.nonce` is unused ({@link isMetaTxNonceUsed}),
+   *    `params.deadline` is in the future, and `params.networkId` matches the
+   *    ledger's network id.
+   */
   async executeMetaFund(
     options: ExecuteMetaFundOptions,
     relayerKeypair: Keypair,
@@ -2749,11 +3267,177 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Bind an Ed25519 public key to `source` for meta-transactions.
+   *
+   * `execute_meta_fund` rejects every call with `MetaTxPubkeySourceMismatch`
+   * unless the signing key was first registered here. Requires `source` auth,
+   * so `sourceKeypair` must be the `source` account.
+   *
+   * @param source        - G-address the key may sign for.
+   * @param pubkeyHex     - 32-byte Ed25519 public key as hex.
+   * @param sourceKeypair - Keypair of `source`.
+   */
+  async registerMetaSigner(
+    source: string,
+    pubkeyHex: string,
+    sourceKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitSourceCall(
+      'registerMetaSigner',
+      'register_meta_signer',
+      source,
+      sourceKeypair,
+      () => [
+        new Address(source).toScVal(),
+        this.hexBytesToScVal(pubkeyHex, 32, 'pubkeyHex'),
+      ],
+    );
+  }
+
+  /**
+   * Remove the meta-transaction key bound to `source`. Later meta-funds for
+   * `source` fail until a new key is registered. Requires `source` auth.
+   */
+  async unregisterMetaSigner(
+    source: string,
+    sourceKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitSourceCall(
+      'unregisterMetaSigner',
+      'unregister_meta_signer',
+      source,
+      sourceKeypair,
+      () => [new Address(source).toScVal()],
+    );
+  }
+
+  /**
+   * Return the Ed25519 key registered for `source` as hex, or `null` when
+   * none is registered.
+   */
+  async queryMetaSigner(source: string): Promise<string | null> {
+    assertAccountAddress(source, 'source');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_meta_signer' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTxWithScVals('query_meta_signer', [new Address(source).toScVal()]),
+      ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query meta signer: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    if (!scVal) return null;
+    const native = scValToNative(scVal);
+    if (native === null || native === undefined) return null;
+    const hex = this.bytesToHex(native);
+    return hex || null;
+  }
+
+  /** Return `true` if `nonce` has already been consumed for `source`. */
+  async isMetaTxNonceUsed(source: string, nonce: string | number | bigint): Promise<boolean> {
+    assertAccountAddress(source, 'source');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_meta_tx_nonce_used' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTxWithScVals('query_meta_tx_nonce_used', [
+          new Address(source).toScVal(),
+          nativeToScVal(BigInt(nonce), { type: 'u64' }),
+        ]),
+      ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query meta-tx nonce: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? Boolean(scValToNative(scVal)) : false;
+  }
+
+  /**
+   * Shared write path for calls authorised by the `source` account itself.
+   * Follows the same hooks / timeout / `status: 'failed'` pattern as the
+   * other mutating methods.
+   */
+  private async submitSourceCall(
+    sdkMethod: string,
+    contractMethod: string,
+    source: string,
+    sourceKeypair: Keypair,
+    buildArgs: () => xdr.ScVal[],
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      sdkMethod,
+      { source },
+      async () => {
+        try {
+          assertAccountAddress(source, 'source');
+          const args = buildArgs();
+
+          const sourceAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: source },
+            () => this.provider.getAccount(source),
+          );
+
+          const tx = new TransactionBuilder(sourceAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(this.contract.call(contractMethod, ...args))
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(sourceKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
   // --- Cross-chain methods ---
 
   /**
    * Fund a C-address from a cross-chain event (called by the relayer service).
    * Requires at least `threshold` valid relayer signatures over the canonical payload hash.
+   *
+   * The payout comes from the contract's cross-chain liquidity reserve for
+   * `asset`, not from accrued fees. If the reserve is smaller than the payout
+   * the contract rejects it with `InsufficientCrossChainReserve`. Check it with
+   * {@link getCrosschainReserve} and top it up with {@link fundCrosschainReserve}.
    */
   async fundCrosschain(
     options: CrossChainFundOptions,
@@ -2833,6 +3517,134 @@ export class OnboardingBridgeSDK {
         }
       },
     );
+  }
+
+  /**
+   * Deposit `amount` of `asset` from the admin into the cross-chain liquidity
+   * reserve (`fund_crosschain_reserve(asset, amount)`). Admin only.
+   *
+   * Takes exactly two contract arguments and **no nonce**, unlike most admin
+   * setters.
+   */
+  async fundCrosschainReserve(
+    options: CrosschainReserveOptions,
+    adminKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitAdminCall(
+      'fundCrosschainReserve',
+      'fund_crosschain_reserve',
+      adminKeypair,
+      { asset: options.asset, amount: options.amount },
+      () => this.crosschainReserveArgs(options),
+    );
+  }
+
+  /**
+   * Withdraw unused liquidity from the cross-chain reserve back to the admin
+   * (`withdraw_crosschain_reserve(asset, amount)`). Admin only, no nonce.
+   * Fails with `InsufficientCrossChainReserve` if `amount` exceeds the reserve.
+   */
+  async withdrawCrosschainReserve(
+    options: CrosschainReserveOptions,
+    adminKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitAdminCall(
+      'withdrawCrosschainReserve',
+      'withdraw_crosschain_reserve',
+      adminKeypair,
+      { asset: options.asset, amount: options.amount },
+      () => this.crosschainReserveArgs(options),
+    );
+  }
+
+  /**
+   * Current cross-chain reserve balance for `asset`
+   * (`query_crosschain_reserve`), as a decimal string in the asset's
+   * smallest unit.
+   *
+   * @throws {Error} On RPC or contract error.
+   */
+  async getCrosschainReserve(asset: string): Promise<string> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_crosschain_reserve' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTxWithScVals('query_crosschain_reserve', [new Address(asset).toScVal()]),
+      ),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get cross-chain reserve: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    if (!scVal) throw new Error('Failed to get cross-chain reserve: no return value');
+    return scValToNative(scVal).toString();
+  }
+
+  private crosschainReserveArgs(options: CrosschainReserveOptions): xdr.ScVal[] {
+    assertContractAddress(options.asset, 'asset');
+    const amount = BigInt(options.amount);
+    if (amount <= 0n || amount > (1n << 127n) - 1n) {
+      throw new Error('amount must be a positive i128');
+    }
+    return [new Address(options.asset).toScVal(), nativeToScVal(amount, { type: 'i128' })];
+  }
+
+  /**
+   * Shared write path for admin calls added for #1134/#1135. Same hooks /
+   * `config.timeout` / `status: 'failed'` pattern as the other mutating methods.
+   */
+  private async submitAdminCall(
+    sdkMethod: string,
+    contractMethod: string,
+    adminKeypair: Keypair,
+    params: Record<string, unknown>,
+    buildArgs: () => xdr.ScVal[],
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(this.hooks, sdkMethod, params, async () => {
+      try {
+        const args = buildArgs();
+        const adminAccount = await withRpcHook(
+          this.hooks,
+          'getAccount',
+          { address: adminKeypair.publicKey() },
+          () => this.provider.getAccount(adminKeypair.publicKey()),
+        );
+
+        const tx = new TransactionBuilder(adminAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: this.networkPassphrase,
+        })
+          .addOperation(this.contract.call(contractMethod, ...args))
+          .setTimeout(this.config.timeout ?? 30)
+          .build();
+
+        const preparedTx = await withRpcHook(
+          this.hooks,
+          'prepareTransaction',
+          { contractMethod },
+          () => this.provider.prepareTransaction(tx),
+        );
+        preparedTx.sign(adminKeypair);
+
+        const response = await withRpcHook(
+          this.hooks,
+          'sendTransaction',
+          { contractMethod },
+          () => this.provider.sendTransaction(preparedTx),
+        );
+
+        return {
+          hash: response.hash,
+          status: response.status === 'PENDING' ? 'pending' : 'failed',
+        };
+      } catch (error: any) {
+        return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+      }
+    });
   }
 
   /** 
@@ -3033,8 +3845,8 @@ export class OnboardingBridgeSDK {
     if ('error' in result && result.error) {
       throw new Error(`Failed to query relayer threshold: ${result.error}`);
     }
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? Number(scValToNative(scVal)) : 0;
+    const scVal = this.requireRetval(result, 'query_relayer_threshold');
+    return Number(scValToNative(scVal));
   }
 
   /**
@@ -3058,8 +3870,644 @@ export class OnboardingBridgeSDK {
     if ('error' in result && result.error) {
       throw new Error(`Failed to query relayer: ${result.error}`);
     }
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? Boolean(scValToNative(scVal)) : false;
+    const scVal = this.requireRetval(result, 'query_is_relayer');
+    return Boolean(scValToNative(scVal));
+  }
+
+  /**
+   * Add a token contract address to the asset whitelist (admin only).
+   *
+   * Only whitelisted assets can be used in `fundCAddress` and batch calls.
+   * Adding an asset that is already whitelisted is idempotent.
+   *
+   * @param asset        - Token contract C-address to whitelist.
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async addAsset(
+    asset: string,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'addAsset',
+      { asset, nonce },
+      async () => {
+        try {
+          assertContractAddress(asset, 'asset');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'add_asset',
+                ...toScVals([new Address(asset)]),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'add_asset' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'add_asset' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Remove a token contract address from the asset whitelist (admin only).
+   *
+   * After removal, funding calls that reference this asset return
+   * `AssetNotWhitelisted`. Existing fee counters for the asset are retained.
+   *
+   * @param asset        - Token contract C-address to remove.
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async removeAsset(
+    asset: string,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'removeAsset',
+      { asset, nonce },
+      async () => {
+        try {
+          assertContractAddress(asset, 'asset');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'remove_asset',
+                ...toScVals([new Address(asset)]),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'remove_asset' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'remove_asset' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Add a DEX pool contract address to the swap-pool whitelist (admin only).
+   *
+   * Only whitelisted pools may appear in the `swap_route` passed to
+   * `fundCAddressWithSwap`. Adding a pool that is already whitelisted is
+   * idempotent.
+   *
+   * @param pool         - DEX pool contract C-address to whitelist.
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async addSwapPool(
+    pool: string,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'addSwapPool',
+      { pool, nonce },
+      async () => {
+        try {
+          assertContractAddress(pool, 'pool');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'add_swap_pool',
+                ...toScVals([new Address(pool)]),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'add_swap_pool' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'add_swap_pool' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Remove a DEX pool contract address from the swap-pool whitelist (admin only).
+   *
+   * After removal, `fundCAddressWithSwap` calls whose `swap_route` references
+   * this pool return `PoolNotWhitelisted`.
+   *
+   * @param pool         - DEX pool contract C-address to remove.
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async removeSwapPool(
+    pool: string,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'removeSwapPool',
+      { pool, nonce },
+      async () => {
+        try {
+          assertContractAddress(pool, 'pool');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'remove_swap_pool',
+                ...toScVals([new Address(pool)]),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'remove_swap_pool' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'remove_swap_pool' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Set the daily transfer limit for a (source, asset) pair (admin only).
+   *
+   * A limit of `0` means transfers are unrestricted for that pair.
+   * `fundCAddress` returns `DailyLimitExceeded` when the source's
+   * cumulative daily volume for that asset exceeds the limit.
+   *
+   * @param source        - G-address of the source account.
+   * @param asset         - Token contract C-address.
+   * @param limitAmount   - Daily limit in the token's smallest unit (≥ 0).
+   * @param adminKeypair  - Keypair of the admin account.
+   * @param nonce         - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async setSourceDailyLimit(
+    source: string,
+    asset: string,
+    limitAmount: string | number | bigint,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'setSourceDailyLimit',
+      { source, asset, limitAmount, nonce },
+      async () => {
+        try {
+          assertAccountAddress(source, 'source');
+          assertContractAddress(asset, 'asset');
+          const amount = BigInt(limitAmount);
+          if (amount < 0n) throw new Error('limitAmount must be a non-negative i128');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'set_source_daily_limit',
+                new Address(source).toScVal(),
+                new Address(asset).toScVal(),
+                nativeToScVal(amount, { type: 'i128' }),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'set_source_daily_limit' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'set_source_daily_limit' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Set a per-asset fee cap in basis points (admin only).
+   *
+   * The effective fee for `asset` is `min(global_fee_bps, cap)`.
+   * Useful for stablecoins or high-value assets where the global rate
+   * would otherwise be too aggressive.
+   *
+   * @param asset        - Token contract C-address to cap.
+   * @param maxFeeBps    - Cap in basis points (0–1000).
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async setAssetFeeCap(
+    asset: string,
+    maxFeeBps: number,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'setAssetFeeCap',
+      { asset, maxFeeBps, nonce },
+      async () => {
+        try {
+          assertContractAddress(asset, 'asset');
+          if (!Number.isInteger(maxFeeBps) || maxFeeBps < 0 || maxFeeBps > 1000) {
+            throw new Error('maxFeeBps must be an integer between 0 and 1000');
+          }
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'set_asset_fee_cap',
+                new Address(asset).toScVal(),
+                nativeToScVal(maxFeeBps, { type: 'u32' }),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'set_asset_fee_cap' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'set_asset_fee_cap' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Set the global minimum transfer amount (admin only).
+   *
+   * `fundCAddress` rejects amounts below this value with `InvalidAmount`.
+   * A value of `0` disables the minimum.
+   *
+   * @param amount       - Minimum amount in the token's smallest unit (≥ 0).
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async setMinimumAmount(
+    amount: string | number | bigint,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'setMinimumAmount',
+      { amount, nonce },
+      async () => {
+        try {
+          const amt = BigInt(amount);
+          if (amt < 0n) throw new Error('amount must be a non-negative i128');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'set_minimum_amount',
+                nativeToScVal(amt, { type: 'i128' }),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'set_minimum_amount' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'set_minimum_amount' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
+  }
+
+  /**
+   * Set the maximum withdrawable amount per `withdrawFees` transaction (admin only).
+   *
+   * `withdrawFees` returns `WithdrawExceedsLimit` when `amount` exceeds this
+   * value. A value of `0` disables the limit.
+   *
+   * @param amount       - Max withdraw per tx in the token's smallest unit (≥ 0).
+   * @param adminKeypair - Keypair of the admin account.
+   * @param nonce        - Optional sequential nonce to prevent replay.
+   *
+   * @returns A {@link TransactionResult}.
+   *
+   * @throws Never — errors are returned as `status: 'failed'`.
+   */
+  async setMaxWithdrawPerTx(
+    amount: string | number | bigint,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(
+      this.hooks,
+      'setMaxWithdrawPerTx',
+      { amount, nonce },
+      async () => {
+        try {
+          const amt = BigInt(amount);
+          if (amt < 0n) throw new Error('amount must be a non-negative i128');
+          const adminAccount = await withRpcHook(
+            this.hooks,
+            'getAccount',
+            { address: adminKeypair.publicKey() },
+            () => this.provider.getAccount(adminKeypair.publicKey()),
+          );
+
+          const tx = new TransactionBuilder(adminAccount, {
+            fee: BASE_FEE,
+            networkPassphrase: this.networkPassphrase,
+          })
+            .addOperation(
+              this.contract.call(
+                'set_max_withdraw_per_tx',
+                nativeToScVal(amt, { type: 'i128' }),
+                this.optionalNonceToScVal(nonce),
+              ),
+            )
+            .setTimeout(this.config.timeout ?? 30)
+            .build();
+
+          const preparedTx = await withRpcHook(
+            this.hooks,
+            'prepareTransaction',
+            { contractMethod: 'set_max_withdraw_per_tx' },
+            () => this.provider.prepareTransaction(tx),
+          );
+          preparedTx.sign(adminKeypair);
+
+          const response = await withRpcHook(
+            this.hooks,
+            'sendTransaction',
+            { contractMethod: 'set_max_withdraw_per_tx' },
+            () => this.provider.sendTransaction(preparedTx),
+          );
+
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+          };
+        } catch (error: any) {
+          return {
+            hash: '',
+            status: 'failed',
+            error: error.message || 'Unknown error',
+          };
+        }
+      },
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -3170,8 +4618,8 @@ export class OnboardingBridgeSDK {
     if ('error' in result && result.error) {
       throw new Error(`Failed to query blocklist status: ${result.error}`);
     }
-    const scVal = (result as any).results?.[0]?.retval;
-    return scVal ? Boolean(scValToNative(scVal)) : false;
+    const scVal = this.requireRetval(result, 'query_is_blocked');
+    return Boolean(scValToNative(scVal));
   }
 
   /**
@@ -3206,8 +4654,151 @@ export class OnboardingBridgeSDK {
     if ('error' in result && result.error) {
       throw new Error(`Failed to query allowlist status: ${result.error}`);
     }
+    const scVal = this.requireRetval(result, 'query_is_allowlisted');
+    return Boolean(scValToNative(scVal));
+  }
+
+  /**
+   * Check whether a token contract address is on the asset whitelist.
+   *
+   * Only whitelisted assets can be used in `fundCAddress` and batch calls.
+   *
+   * @param asset - Token contract C-address to check.
+   *
+   * @returns `true` if `asset` is whitelisted.
+   *
+   * @throws {Error} On RPC failure.
+   */
+  async isAssetWhitelisted(asset: string): Promise<boolean> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_is_asset_whitelisted' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTx('query_is_asset_whitelisted', [new Address(asset)]),
+      ),
+    );
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query asset whitelist status: ${result.error}`);
+    }
     const scVal = (result as any).results?.[0]?.retval;
     return scVal ? Boolean(scValToNative(scVal)) : false;
+  }
+
+  /**
+   * Check whether a DEX pool contract address is on the swap-pool whitelist.
+   *
+   * Only whitelisted pools may appear in the `swap_route` passed to
+   * `fundCAddressWithSwap`.
+   *
+   * @param pool - DEX pool contract C-address to check.
+   *
+   * @returns `true` if `pool` is whitelisted.
+   *
+   * @throws {Error} On RPC failure.
+   */
+  async isPoolWhitelisted(pool: string): Promise<boolean> {
+    assertContractAddress(pool, 'pool');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_is_pool_whitelisted' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTx('query_is_pool_whitelisted', [new Address(pool)]),
+      ),
+    );
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query pool whitelist status: ${result.error}`);
+    }
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? Boolean(scValToNative(scVal)) : false;
+  }
+
+  /**
+   * Query the daily transfer limit for a (source, asset) pair.
+   *
+   * Returns `'0'` if no limit has been configured, meaning transfers are
+   * unrestricted for that pair.
+   *
+   * @param source - G-address of the source account.
+   * @param asset  - Token contract C-address.
+   *
+   * @returns The daily limit in the token's smallest unit as a decimal string.
+   *
+   * @throws {Error} On RPC failure.
+   */
+  async querySourceDailyLimit(source: string, asset: string): Promise<string> {
+    assertAccountAddress(source, 'source');
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_source_daily_limit' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTx('query_source_daily_limit', [new Address(source), new Address(asset)]),
+      ),
+    );
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query source daily limit: ${result.error}`);
+    }
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? scValToNative(scVal).toString() : '0';
+  }
+
+  /**
+   * Query the per-asset fee cap in basis points.
+   *
+   * Returns `1000` (the contract-wide maximum) if no cap has been set,
+   * meaning the global rate applies uncapped.
+   *
+   * @param asset - Token contract C-address.
+   *
+   * @returns The fee cap in basis points as a `number`.
+   *
+   * @throws {Error} On RPC failure.
+   */
+  async queryAssetFeeCap(asset: string): Promise<number> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_asset_fee_cap' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTx('query_asset_fee_cap', [new Address(asset)]),
+      ),
+    );
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query asset fee cap: ${result.error}`);
+    }
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? Number(scValToNative(scVal)) : 0;
+  }
+
+  /**
+   * Query the maximum withdrawable amount per `withdrawFees` transaction.
+   *
+   * Returns `'0'` if no limit has been configured, meaning there is no
+   * per-transaction cap.
+   *
+   * @returns The max withdraw per tx as a decimal string.
+   *
+   * @throws {Error} On RPC failure.
+   */
+  async queryMaxWithdrawPerTx(): Promise<string> {
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_max_withdraw_per_tx' },
+      () => this.provider.simulateTransaction(
+        this.buildSimulationTx('query_max_withdraw_per_tx', []),
+      ),
+    );
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query max withdraw per tx: ${result.error}`);
+    }
+    const scVal = (result as any).results?.[0]?.retval;
+    return scVal ? scValToNative(scVal).toString() : '0';
   }
 
   /**
@@ -3295,7 +4886,12 @@ export class OnboardingBridgeSDK {
         ? String(simResult.minResourceFee)
         : '0';
 
-    const feeStats = await this.provider.getFeeStats();
+    const feeStats = await withRpcHook(
+      this.hooks,
+      'getFeeStats',
+      { contractMethod: 'estimate_cost' },
+      () => this.provider.getFeeStats(),
+    );
     const inclusionFee = String(feeStats.sorobanInclusionFee?.p50 ?? BASE_FEE);
 
     // Total fee = inclusion + resource
@@ -3351,6 +4947,15 @@ export class OnboardingBridgeSDK {
   /**
    * Convert JavaScript values to Soroban SCVals.
    */
+  /** Returns the simulation retval or throws if the RPC response carried none. */
+  private requireRetval(result: unknown, method: string): any {
+    const scVal = (result as any)?.results?.[0]?.retval;
+    if (!scVal) {
+      throw new Error(`${method} returned no value`);
+    }
+    return scVal;
+  }
+
   private buildSimulationTx(method: string, args: any[]) {
     return buildSharedSimTx(this.contract, method, args, this.networkPassphrase, this.config.timeout ?? 30);
   }
@@ -3367,6 +4972,35 @@ export class OnboardingBridgeSDK {
       .build();
   }
 
+  /**
+   * Polls getTransaction until the transaction leaves NOT_FOUND. Gives up after
+   * the transaction time bound (config.timeout) plus slack, since an expired or
+   * dropped transaction will never be found.
+   */
+  private async pollTransaction(hash: string, contractMethod?: string): Promise<any> {
+    const intervalMs = 1000;
+    const timeoutSeconds = this.config.timeout ?? 30;
+    const maxSeconds = timeoutSeconds + 10;
+    const maxAttempts = Math.max(1, Math.ceil((maxSeconds * 1000) / intervalMs));
+    const fetchOnce = () =>
+      withRpcHook(
+        this.hooks,
+        'getTransaction',
+        { hash, ...(contractMethod ? { contractMethod } : {}) },
+        () => this.provider.getTransaction(hash),
+      );
+
+    let response = await fetchOnce();
+    for (let attempt = 0; response.status === 'NOT_FOUND' && attempt < maxAttempts; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      response = await fetchOnce();
+    }
+    if (response.status === 'NOT_FOUND') {
+      throw new Error(`Transaction ${hash} not found after ${maxSeconds}s (expired or dropped)`);
+    }
+    return response;
+  }
+
   private async waitForContractReturnValue<T>(
     submitted: TransactionResult,
     method: string,
@@ -3377,19 +5011,7 @@ export class OnboardingBridgeSDK {
     }
 
     try {
-      const getTransaction = () =>
-        withRpcHook(
-          this.hooks,
-          'getTransaction',
-          { hash: submitted.hash, contractMethod: method },
-          () => this.provider.getTransaction(submitted.hash),
-        );
-      let response = await getTransaction();
-
-      while (response.status === 'NOT_FOUND') {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        response = await getTransaction();
-      }
+      const response = await this.pollTransaction(submitted.hash, method);
 
       if (response.status === 'FAILED') {
         return {
@@ -3499,6 +5121,242 @@ export class OnboardingBridgeSDK {
         }
       },
     );
+  }
+
+  // --- TTL maintenance ---
+
+  /**
+   * Extend the contract's instance-storage TTL (`extend_instance_ttl`). Admin only.
+   *
+   * @param ttl          - Target TTL in ledgers (`u32`), capped by the configured max.
+   * @param adminKeypair - Admin keypair.
+   * @param nonce        - Optional sequential admin nonce (`void` when omitted).
+   */
+  async extendInstanceTtl(
+    ttl: number,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('extendInstanceTtl', 'extend_instance_ttl', adminKeypair, { ttl, nonce }, () => [
+      this.u32ToScVal(ttl, 'ttl'),
+      this.optionalNonceToScVal(nonce),
+    ]);
+  }
+
+  /**
+   * Extend the TTL of the persistent entries keyed by `keyAsset`
+   * (`extend_persistent_ttl`). Admin only.
+   */
+  async extendPersistentTtl(
+    keyAsset: string,
+    ttl: number,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('extendPersistentTtl', 'extend_persistent_ttl', adminKeypair, { keyAsset, ttl, nonce }, () => {
+      assertContractAddress(keyAsset, 'keyAsset');
+      return [new Address(keyAsset).toScVal(), this.u32ToScVal(ttl, 'ttl'), this.optionalNonceToScVal(nonce)];
+    });
+  }
+
+  /**
+   * Extend the TTL of the per-source persistent entries for `(source, asset)`
+   * (`extend_source_persistent_ttl`). Admin only.
+   */
+  async extendSourcePersistentTtl(
+    source: string,
+    asset: string,
+    ttl: number,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall(
+      'extendSourcePersistentTtl',
+      'extend_source_persistent_ttl',
+      adminKeypair,
+      { source, asset, ttl, nonce },
+      () => {
+        assertAddress(source, 'source');
+        assertContractAddress(asset, 'asset');
+        return [
+          new Address(source).toScVal(),
+          new Address(asset).toScVal(),
+          this.u32ToScVal(ttl, 'ttl'),
+          this.optionalNonceToScVal(nonce),
+        ];
+      },
+    );
+  }
+
+  /**
+   * Extend the TTL of a timelock entry (`extend_timelock_ttl`). Takes no nonce
+   * and needs no admin auth: any account can pay to keep a timelock with a
+   * distant `release_time` from being archived before it is claimable.
+   */
+  async extendTimelockTtl(
+    id: string | number | bigint,
+    ttl: number,
+    signerKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('extendTimelockTtl', 'extend_timelock_ttl', signerKeypair, { id, ttl }, () => [
+      this.u64ToScVal(id, 'id'),
+      this.u32ToScVal(ttl, 'ttl'),
+    ]);
+  }
+
+  /**
+   * Extend the TTL of a commit-reveal commitment (`extend_commitment_ttl`).
+   * No nonce, no admin auth.
+   */
+  async extendCommitmentTtl(
+    id: string | number | bigint,
+    ttl: number,
+    signerKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('extendCommitmentTtl', 'extend_commitment_ttl', signerKeypair, { id, ttl }, () => [
+      this.u64ToScVal(id, 'id'),
+      this.u32ToScVal(ttl, 'ttl'),
+    ]);
+  }
+
+  /**
+   * Extend the TTL of a relayer registration (`extend_relayer_ttl`).
+   * No nonce, no admin auth.
+   *
+   * @param pubkeyHex - The relayer's 32-byte Ed25519 key as 64 lowercase hex chars.
+   */
+  async extendRelayerTtl(
+    pubkeyHex: string,
+    ttl: number,
+    signerKeypair: Keypair,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('extendRelayerTtl', 'extend_relayer_ttl', signerKeypair, { pubkey: pubkeyHex, ttl }, () => {
+      assertRelayerPubkey(pubkeyHex, 'pubkeyHex');
+      return [xdr.ScVal.scvBytes(Buffer.from(pubkeyHex, 'hex')), this.u32ToScVal(ttl, 'ttl')];
+    });
+  }
+
+  /** Set the maximum instance-storage TTL (`set_max_instance_ttl`). Admin only. */
+  async setMaxInstanceTtl(
+    ttl: number,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('setMaxInstanceTtl', 'set_max_instance_ttl', adminKeypair, { ttl, nonce }, () => [
+      this.u32ToScVal(ttl, 'ttl'),
+      this.optionalNonceToScVal(nonce),
+    ]);
+  }
+
+  /** Set the maximum persistent-storage TTL (`set_max_persistent_ttl`). Admin only. */
+  async setMaxPersistentTtl(
+    ttl: number,
+    adminKeypair: Keypair,
+    nonce?: string | number | bigint,
+  ): Promise<TransactionResult> {
+    return this.submitTtlCall('setMaxPersistentTtl', 'set_max_persistent_ttl', adminKeypair, { ttl, nonce }, () => [
+      this.u32ToScVal(ttl, 'ttl'),
+      this.optionalNonceToScVal(nonce),
+    ]);
+  }
+
+  /**
+   * Read the TTL configuration (`query_ttl_config`).
+   *
+   * @returns `maxInstanceTtl` and `maxPersistentTtl` (the configurable caps),
+   *   `hardCeiling` (`MAX_ALLOWED_TTL`) and `criticalThreshold`
+   *   (`CRITICAL_ENTRY_TTL_THRESHOLD`), all in ledgers.
+   */
+  async queryTtlConfig(): Promise<TtlConfig> {
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_ttl_config' },
+      () => this.provider.simulateTransaction(this.buildSimulationTx('query_ttl_config', [])),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to query TTL config: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    if (!scVal) throw new Error('Failed to query TTL config: no return value');
+    const [maxInstanceTtl, maxPersistentTtl, hardCeiling, criticalThreshold] =
+      scValToNative(scVal) as Array<number | bigint>;
+    return {
+      maxInstanceTtl: Number(maxInstanceTtl),
+      maxPersistentTtl: Number(maxPersistentTtl),
+      hardCeiling: Number(hardCeiling),
+      criticalThreshold: Number(criticalThreshold),
+    };
+  }
+
+  private u32ToScVal(value: number, field: string): xdr.ScVal {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new Error(`${field} must be a u32 integer`);
+    }
+    return nativeToScVal(value, { type: 'u32' });
+  }
+
+  private u64ToScVal(value: string | number | bigint, field: string): xdr.ScVal {
+    const big = BigInt(value);
+    if (big < 0n || big > (1n << 64n) - 1n) throw new Error(`${field} must fit a u64`);
+    return nativeToScVal(big, { type: 'u64' });
+  }
+
+  /**
+   * Shared write path for the TTL wrappers: validates and encodes the
+   * arguments, then follows the usual hooks / `config.timeout` /
+   * `status: 'failed'` pattern.
+   */
+  private async submitTtlCall(
+    sdkMethod: string,
+    contractMethod: string,
+    signerKeypair: Keypair,
+    params: Record<string, unknown>,
+    buildArgs: () => xdr.ScVal[],
+  ): Promise<TransactionResult> {
+    return withTransactionHooks(this.hooks, sdkMethod, params, async () => {
+      try {
+        const args = buildArgs();
+        const signerAccount = await withRpcHook(
+          this.hooks,
+          'getAccount',
+          { address: signerKeypair.publicKey() },
+          () => this.provider.getAccount(signerKeypair.publicKey()),
+        );
+
+        const tx = new TransactionBuilder(signerAccount, {
+          fee: BASE_FEE,
+          networkPassphrase: this.networkPassphrase,
+        })
+          .addOperation(this.contract.call(contractMethod, ...args))
+          .setTimeout(this.config.timeout ?? 30)
+          .build();
+
+        const preparedTx = await withRpcHook(
+          this.hooks,
+          'prepareTransaction',
+          { contractMethod },
+          () => this.provider.prepareTransaction(tx),
+        );
+        preparedTx.sign(signerKeypair);
+
+        const response = await withRpcHook(
+          this.hooks,
+          'sendTransaction',
+          { contractMethod },
+          () => this.provider.sendTransaction(preparedTx),
+        );
+
+        return {
+          hash: response.hash,
+          status: response.status === 'PENDING' ? 'pending' : 'failed',
+        };
+      } catch (error: any) {
+        return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+      }
+    });
   }
 
   private hexBytesToScVal(hex: string, expectedBytes: number, fieldName: string): xdr.ScVal {
