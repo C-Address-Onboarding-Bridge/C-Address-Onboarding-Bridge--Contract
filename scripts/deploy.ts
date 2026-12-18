@@ -150,7 +150,7 @@ function loadConfig(network: NetworkName): DeployConfig {
         adminSecretKey: raw.adminSecretKey ?? '',
         feeCollectorPublicKey: raw.feeCollectorPublicKey ?? '',
         feeBps: raw.feeBps ?? 50,
-        wasmPath: raw.wasmPath ?? './target/wasm32-unknown-unknown/release/onboarding_bridge.wasm',
+        wasmPath: raw.wasmPath ?? './target/wasm32v1-none/release/onboarding_bridge.wasm',
       };
     }
   }
@@ -165,7 +165,7 @@ function loadConfig(network: NetworkName): DeployConfig {
     adminSecretKey: 'S...YOUR_ADMIN_SECRET_KEY',
     feeCollectorPublicKey: 'G...YOUR_FEE_COLLECTOR_PUBLIC_KEY',
     feeBps: 50,
-    wasmPath: './target/wasm32-unknown-unknown/release/onboarding_bridge.wasm',
+    wasmPath: './target/wasm32v1-none/release/onboarding_bridge.wasm',
   };
   fs.writeFileSync(templatePath, JSON.stringify(template, null, 2));
   console.log(`No config found. Created template at ${templatePath}`);
