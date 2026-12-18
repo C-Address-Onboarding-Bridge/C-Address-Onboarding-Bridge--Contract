@@ -203,6 +203,7 @@ async function main() {
       version: registryEntry.version,
       commit: registryEntry.commit,
       wasm_hash: registryEntry.wasm_hash,
+      timestamp: registryEntry.timestamp,
     });
     const signatureBuffer = Buffer.from(registryEntry.signature, 'hex');
 

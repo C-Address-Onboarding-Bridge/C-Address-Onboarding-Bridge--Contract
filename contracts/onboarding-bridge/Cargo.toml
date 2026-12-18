@@ -5,6 +5,10 @@ edition.workspace = true
 description.workspace = true
 license.workspace = true
 repository.workspace = true
+# Issue #1160: these are test-only fixtures/snapshots (~4 MB, 151 files) with
+# no purpose in a published crate -- without this, `cargo publish` ships
+# them inside the crates.io package.
+exclude = ["test_snapshots/", "test_fixtures/"]
 
 [lib]
 # `rlib` alongside `cdylib` so benches/ and integration targets can link the

@@ -231,6 +231,11 @@ pub enum DataKey {
     AllowlistMode,
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
+    // Issue #1163: global per-asset daily outflow cap, enforced in addition
+    // to (not instead of) the per-source limit above, so a source with no
+    // per-source entry is still bounded by this contract-wide ceiling.
+    AssetDailyLimit(Address),
+    AssetDailyUsage(Address, u64),
     AssetFeeCap(Address),
     Nonce(Address),
     ReferralRate,
@@ -1674,6 +1679,25 @@ fn read_source_daily_limit(env: &Env, source: &Address, asset: &Address) -> i128
         .unwrap_or(0)
 }
 
+// Issue #1163: global per-asset daily outflow cap. Tracked independently of
+// the per-source limit/usage above — both are checked and both are updated
+// on every call, so a fresh or sybil source address (no `SourceDailyLimit`
+// entry) is still bounded by this contract-wide ceiling. Kept at the same
+// "0 means unlimited" convention as the per-source limit for consistency.
+
+fn save_asset_daily_limit(env: &Env, asset: &Address, limit: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::AssetDailyLimit(asset.clone()), &limit);
+}
+
+fn read_asset_daily_limit(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::AssetDailyLimit(asset.clone()))
+        .unwrap_or(0)
+}
+
 /// Length of one rolling-window bucket, in seconds.
 const DAILY_WINDOW_BUCKET_SECS: u64 = 3_600;
 
@@ -1699,13 +1723,28 @@ fn rolling_window_usage(env: &Env, source: &Address, asset: &Address, bucket: u6
     total
 }
 
-/// Enforces the rolling 24-hour daily limit for `(source, asset)` and records
-/// `amount` against the current hourly bucket.
+/// Sums the global per-asset usage recorded in the rolling 24-hour window
+/// ending at the current hourly bucket, across every source. Mirrors
+/// [`rolling_window_usage`] but keyed by asset alone.
+fn asset_rolling_window_usage(env: &Env, asset: &Address, bucket: u64) -> i128 {
+    let mut total: i128 = 0;
+    let first = bucket.saturating_sub(DAILY_WINDOW_BUCKETS - 1);
+    for b in first..=bucket {
+        let key = DataKey::AssetDailyUsage(asset.clone(), b);
+        let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+        total = total.saturating_add(used);
+    }
+    total
+}
+
+/// Enforces the rolling 24-hour daily limit for `(source, asset)` *and* the
+/// global per-asset cap (issue #1163), recording `amount` against both the
+/// per-source and the per-asset current hourly bucket.
 ///
 /// Usage is recorded even when no limit is configured (`limit == 0`), so a
 /// limit set later in the window immediately accounts for volume already
-/// bridged. The extra writes are bounded (one bucket per call) and are pruned
-/// implicitly: buckets older than the window are never read again.
+/// bridged. The extra writes are bounded (two buckets per call) and are
+/// pruned implicitly: buckets older than the window are never read again.
 fn check_daily_limit(
     env: &Env,
     source: &Address,
@@ -1724,12 +1763,35 @@ fn check_daily_limit(
             return Err(BridgeError::DailyLimitExceeded);
         }
     }
+
+    let asset_limit = read_asset_daily_limit(env, asset);
+    let asset_key = DataKey::AssetDailyUsage(asset.clone(), bucket);
+    let asset_used: i128 = env.storage().temporary().get(&asset_key).unwrap_or(0);
+    let asset_updated = safe_math::safe_add(asset_used, amount)?;
+    if asset_limit != 0 {
+        let asset_window_used = asset_rolling_window_usage(env, asset, bucket);
+        let asset_projected = safe_math::safe_add(asset_window_used, amount)?;
+        if asset_projected > asset_limit {
+            return Err(BridgeError::DailyLimitExceeded);
+        }
+    }
+
+    // Both counters are independent and both must be updated — the global
+    // counter would otherwise under-count outflow that the per-source branch
+    // above already allowed through.
     env.storage().temporary().set(&key, &updated);
-    // Temporary entries are not auto-extended; keep the counter alive for the
-    // remainder of the day (plus a margin) so it expires once the day rolls over.
+    env.storage().temporary().set(&asset_key, &asset_updated);
+    // Temporary entries are not auto-extended; keep the counters alive for
+    // the remainder of the day (plus a margin) so they expire once the day
+    // rolls over.
     env.storage()
         .temporary()
         .extend_ttl(&key, DAILY_USAGE_TTL_LEDGERS, DAILY_USAGE_TTL_LEDGERS);
+    env.storage().temporary().extend_ttl(
+        &asset_key,
+        DAILY_USAGE_TTL_LEDGERS,
+        DAILY_USAGE_TTL_LEDGERS,
+    );
     Ok(())
 }
 
@@ -2629,6 +2691,77 @@ impl OnboardingBridge {
     ) -> Result<i128, BridgeError> {
         check_initialized(&env)?;
         Ok(read_source_daily_limit(&env, &source, &asset))
+    }
+
+    /// Sets (or clears) the GLOBAL per-asset daily outflow cap (issue #1163).
+    ///
+    /// This is enforced in addition to, not instead of, any per-source limit
+    /// configured via [`Self::set_source_daily_limit`]: both must pass for a
+    /// transfer to succeed. Unlike the per-source limit, this cap applies to
+    /// every source address moving `asset` through this contract, including
+    /// one with no per-source entry at all — the control operators need to
+    /// bound total exposure without first knowing every source address in
+    /// advance.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset the global cap applies to.
+    /// * `limit_amount` (`i128`) — Maximum gross tokens of `asset` allowed
+    ///   through this contract (summed across all sources) in any rolling
+    ///   24-hour window. Use `0` to disable.
+    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()`.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    pub fn set_asset_daily_limit(
+        env: Env,
+        asset: Address,
+        limit_amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if limit_amount < 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        check_asset_whitelisted(&env, &asset)?;
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+
+        let old_limit = read_asset_daily_limit(&env, &asset);
+        save_asset_daily_limit(&env, &asset, limit_amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("AssetDailyLimitChanged", old_limit, limit_amount),
+            (admin, asset),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the GLOBAL per-asset daily transfer limit (issue #1163).
+    ///
+    /// Returns `0` if no global cap has been configured, meaning transfers
+    /// of `asset` are unrestricted at the contract-wide level (per-source
+    /// limits, if any, still apply independently).
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset to query.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_asset_daily_limit(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_asset_daily_limit(&env, &asset))
     }
 
     /// Returns the cumulative gross amount `source` has deposited in `asset`
