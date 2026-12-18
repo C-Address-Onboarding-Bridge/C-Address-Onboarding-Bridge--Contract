@@ -314,11 +314,21 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
 ///
 /// The id is `sha256(rpc_event_id)` (#885). `event_index` is only used as a
 /// fallback when the raw event carries no RPC `id` (older fixtures).
+///
+/// An event whose `inSuccessfulContractCall` field is explicitly `false` is
+/// skipped (returns `None`): it came from a contract call that did not
+/// succeed, so it must not be indexed/delivered as if real funding happened.
+/// Real `getEvents` entries always carry this field; it is only treated as
+/// optional so older/unit-test fixtures that omit it still parse.
 fn parse_contract_event(
     raw: &serde_json::Value,
     contract_id: &str,
     event_index: usize,
 ) -> Option<IndexedEvent> {
+    if raw.get("inSuccessfulContractCall") == Some(&serde_json::Value::Bool(false)) {
+        return None;
+    }
+
     let topics = raw.get("topic")?.as_array()?;
     if topics.is_empty() {
         return None;
@@ -337,8 +347,14 @@ fn parse_contract_event(
         .and_then(|t| t.as_str())
         .unwrap_or("")
         .to_string();
+    // #1148 - real Soroban RPC `getEvents` entries carry `ledgerClosedAt` (the
+    // time the ledger actually closed on-chain), not `createdAt` (which does
+    // not exist on a `BaseEventResponse`). Falling back to the ingestion time
+    // here would silently mislabel every backfilled/replayed event with the
+    // time it happened to be polled rather than when the funding occurred;
+    // the fallback below is kept only for fixtures/tests that omit the field.
     let timestamp = raw
-        .get("createdAt")
+        .get("ledgerClosedAt")
         .and_then(|t| t.as_str())
         .unwrap_or(&chrono::Utc::now().to_rfc3339())
         .to_string();
@@ -369,8 +385,23 @@ fn parse_contract_event(
     //   FeesWithdrawn              -> (fee_collector)
     //   AdminProposed/Transferred  -> (from, to)
     //   FeeCollector*Proposed/...  -> (from, to)
-    //   CommitFund / BatchTransferFailed / remaining admin/config events
+    //   CrossChainFunded           -> (target)              (#1149)
+    //   TimelockClaimed            -> (target)               (#1149)
+    //   EmergencyWithdrawal (topic "TokensReclaimed")
+    //                              -> (admin, asset)         (#1149)
+    //   Initialized                -> (admin, fee_collector)  (#1149)
+    //   MinimumAmountChanged / MaxWithdrawPerTxChanged
+    //                              -> (old_amount, amount), i128 topics (#1149)
+    //   CommitFund / BatchTransferFailed / TimelockCreated / BatchCompleted
+    //   (single source topic only, no target) / remaining admin/config events
     //                              -> (source, target)
+    //
+    // Known pre-existing issue NOT fixed here (same root cause, out of scope
+    // for #1149, which named only the six arms above): SourceDailyLimitChanged,
+    // AssetFeeCapChanged, FeeBpsChanged, ReferralRateChanged,
+    // MaxInstanceTtlChanged, MaxPersistentTtlChanged and AllowlistModeChanged
+    // all publish two numeric (i128/u64/bool) topics that still fall into the
+    // generic arm below and get mislabelled as "source"/"target".
     //
     // The generic arm must stay last: any arm after it would be unreachable
     // (see #891).
@@ -419,6 +450,43 @@ fn parse_contract_event(
         }
         // ("RelayerAdded",) - admin and pubkey carried in value, not topics
         BridgeEventType::RelayerAdded => {}
+        // ("CrossChainFunded", target) - recipient is the ONLY extra topic;
+        // the rest (chain_id, tx_hash, amount, fee, asset) is carried in
+        // value. Must be labelled "target", not "source" (#1149), or a
+        // target_filter subscription never matches the address that was
+        // actually paid.
+        BridgeEventType::CrossChainFunded => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "target");
+        }
+        // ("TimelockClaimed", target) - same single-topic shape as
+        // CrossChainFunded; (id, net_amount, fee, asset) is in value (#1149).
+        BridgeEventType::TimelockClaimed => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "target");
+        }
+        // ("TokensReclaimed", admin, asset) - decodes to BridgeEventType::
+        // EmergencyWithdrawal per BridgeEventType::from_topic. The asset must
+        // be labelled "asset" (so asset_filter can match it), not "target"
+        // (#1149).
+        BridgeEventType::EmergencyWithdrawal => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "admin");
+            insert_topic_str(&mut data, &decoded_topics, 2, "asset");
+        }
+        // ("Initialized", admin, fee_collector) - fee_bps is in value.
+        // fee_collector must keep its own name, not be mislabelled "target"
+        // (#1149).
+        BridgeEventType::Initialized => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "admin");
+            insert_topic_str(&mut data, &decoded_topics, 2, "fee_collector");
+        }
+        // ("MinimumAmountChanged", old_amount, amount) /
+        // ("MaxWithdrawPerTxChanged", old_amount, amount) - both topics are
+        // i128 amounts, not addresses; the generic arm's "source"/"target"
+        // labels made no sense for these and left the raw base64 XDR
+        // undecoded. Now decoded via decode_scval's U128/I128 support (#1149).
+        BridgeEventType::MinimumAmountChanged | BridgeEventType::MaxWithdrawPerTxChanged => {
+            insert_topic_str(&mut data, &decoded_topics, 1, "old_amount");
+            insert_topic_str(&mut data, &decoded_topics, 2, "amount");
+        }
         // ("AdminTransferCancelled",) / ("FeeCollectorTransferCancelled",) /
         // ("FeeTiersSet", admin) / ("LoyaltyTokenSet", admin) - admin in topics[1]
         BridgeEventType::AdminTransferCancelled
@@ -445,9 +513,10 @@ fn parse_contract_event(
     // page and made two events of the same transaction collide when a batch
     // spanned pages. `event_index` is only used as a fallback for fixtures
     // that predate the RPC `id` field.
+    let rpc_id = raw.get("id").and_then(|v| v.as_str());
     let id = {
         let mut hasher = Sha256::new();
-        match raw.get("id").and_then(|v| v.as_str()) {
+        match rpc_id {
             Some(rpc_id) => hasher.update(rpc_id.as_bytes()),
             None => {
                 hasher.update(ledger.to_le_bytes());
@@ -460,6 +529,13 @@ fn parse_contract_event(
         hex::encode(hasher.finalize())
     };
 
+    // #1150 - keep the RPC's own id (ledger-tx-op-event, lexicographically
+    // sortable) separately from the sha256 dedup `id` above, which discards
+    // its ordering information. This is what lets `/api/events` reconstruct
+    // true on-chain order within a ledger and page with a stable keyset
+    // cursor instead of OFFSET over a non-unique, newest-first order.
+    let rpc_order = rpc_id.map(str::to_string);
+
     Some(IndexedEvent {
         id,
         event_type: event_type.as_str().to_string(),
@@ -468,6 +544,7 @@ fn parse_contract_event(
         tx_hash,
         timestamp,
         data: serde_json::Value::Object(data),
+        rpc_order,
     })
 }
 
@@ -519,6 +596,21 @@ fn decode_scval(bytes: &[u8]) -> Result<serde_json::Value, &'static str> {
         6 => Ok(serde_json::Value::Number(
             (read_u64(bytes, &mut cursor)? as i64).into(),
         )),
+        // #1149 - ScVal::U128 / ScVal::I128: two big-endian 64-bit halves (hi,
+        // lo). Represented as a decimal string, not a JSON number, since a
+        // 128-bit value can exceed both i64/u64 and f64's exact-integer range.
+        9 => {
+            let hi = read_u64(bytes, &mut cursor)?;
+            let lo = read_u64(bytes, &mut cursor)?;
+            let value: u128 = ((hi as u128) << 64) | (lo as u128);
+            Ok(serde_json::Value::String(value.to_string()))
+        }
+        10 => {
+            let hi = read_u64(bytes, &mut cursor)?;
+            let lo = read_u64(bytes, &mut cursor)?;
+            let value: i128 = (((hi as i64) as i128) << 64) | (lo as i128);
+            Ok(serde_json::Value::String(value.to_string()))
+        }
         13..=15 => {
             let raw = read_opaque(bytes, &mut cursor)?;
             if kind == 15 || kind == 14 {
@@ -666,7 +758,7 @@ mod tests {
             "topic": topics,
             "ledger": 10,
             "txHash": "cafebabe00000000",
-            "createdAt": "2024-06-01T12:00:00Z",
+            "ledgerClosedAt": "2024-06-01T12:00:00Z",
             "value": null
         })
     }
@@ -701,7 +793,7 @@ mod tests {
         let raw = serde_json::json!({
             "topic": ["CAddressFunded"],
             "txHash": "aabbccdd",
-            "createdAt": "2024-01-01T00:00:00Z"
+            "ledgerClosedAt": "2024-01-01T00:00:00Z"
         });
         let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
         assert_eq!(event.ledger_sequence, 0, "missing ledger must default to 0");
@@ -721,9 +813,9 @@ mod tests {
         );
     }
 
-    /// Missing `createdAt` field must not panic; a fallback timestamp is used.
+    /// Missing `ledgerClosedAt` field must not panic; a fallback timestamp is used.
     #[test]
-    fn test_parse_uses_fallback_timestamp_when_created_at_missing() {
+    fn test_parse_uses_fallback_timestamp_when_ledger_closed_at_missing() {
         let raw = serde_json::json!({
             "topic": ["FeesWithdrawn"],
             "ledger": 99,
@@ -734,6 +826,30 @@ mod tests {
         assert!(
             !event.timestamp.is_empty(),
             "fallback timestamp must be non-empty"
+        );
+    }
+
+    /// #1148: an event from a contract call that did not succeed must not be
+    /// indexed/delivered as if real funding happened.
+    #[test]
+    fn test_parse_skips_event_when_contract_call_was_not_successful() {
+        let mut raw = raw_event(serde_json::json!(["CAddressFunded", "A", "B", "C"]));
+        raw["inSuccessfulContractCall"] = serde_json::json!(false);
+        assert!(
+            parse_contract_event(&raw, "C1", 0).is_none(),
+            "inSuccessfulContractCall: false must yield None"
+        );
+    }
+
+    /// #1148: a `true` (or absent, for older fixtures) inSuccessfulContractCall
+    /// must not block parsing.
+    #[test]
+    fn test_parse_keeps_event_when_contract_call_was_successful() {
+        let mut raw = raw_event(serde_json::json!(["CAddressFunded", "A", "B", "C"]));
+        raw["inSuccessfulContractCall"] = serde_json::json!(true);
+        assert!(
+            parse_contract_event(&raw, "C1", 0).is_some(),
+            "inSuccessfulContractCall: true must still parse"
         );
     }
 
@@ -912,7 +1028,7 @@ mod tests {
             ],
             "ledger": 10,
             "txHash": "cafebabe00000000",
-            "createdAt": "2024-06-01T12:00:00Z",
+            "ledgerClosedAt": "2024-06-01T12:00:00Z",
             "value": "AAAAAwAAACo="
         });
         let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
@@ -1063,6 +1179,94 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // Issue #1149 - default topic mapping mislabelled several events' topics
+    // -----------------------------------------------------------------------
+
+    /// `CrossChainFunded` publishes (name, target). The recipient must land in
+    /// `data["target"]` so a target_filter subscription matches it, not in
+    /// `data["source"]` (the old, generic-arm behavior).
+    #[test]
+    fn test_cross_chain_funded_labels_target_not_source() {
+        let raw = raw_event(serde_json::json!(["CrossChainFunded", "CRECIPIENT"]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert_eq!(event.data["target"].as_str(), Some("CRECIPIENT"));
+        assert!(
+            event.data["source"].is_null(),
+            "CrossChainFunded must not label topics[1] as source"
+        );
+    }
+
+    /// `TimelockClaimed` publishes (name, target) - same shape as CrossChainFunded.
+    #[test]
+    fn test_timelock_claimed_labels_target_not_source() {
+        let raw = raw_event(serde_json::json!(["TimelockClaimed", "CRECIPIENT"]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert_eq!(event.data["target"].as_str(), Some("CRECIPIENT"));
+        assert!(event.data["source"].is_null());
+    }
+
+    /// `TokensReclaimed` (BridgeEventType::EmergencyWithdrawal) publishes
+    /// (name, admin, asset). The asset must land in `data["asset"]` so
+    /// asset_filter can match it, not in `data["target"]`.
+    #[test]
+    fn test_tokens_reclaimed_labels_admin_and_asset() {
+        let raw = raw_event(serde_json::json!(["TokensReclaimed", "GADMIN", "CASSET"]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert_eq!(event.event_type, "EmergencyWithdrawal");
+        assert_eq!(event.data["admin"].as_str(), Some("GADMIN"));
+        assert_eq!(event.data["asset"].as_str(), Some("CASSET"));
+        assert!(event.data["target"].is_null());
+    }
+
+    /// `Initialized` publishes (name, admin, fee_collector).
+    #[test]
+    fn test_initialized_labels_admin_and_fee_collector() {
+        let raw = raw_event(serde_json::json!(["Initialized", "GADMIN", "GCOLLECTOR"]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert_eq!(event.data["admin"].as_str(), Some("GADMIN"));
+        assert_eq!(event.data["fee_collector"].as_str(), Some("GCOLLECTOR"));
+        assert!(event.data["target"].is_null());
+    }
+
+    /// Encode a 128-bit value as the raw XDR bytes of `ScVal::I128` (kind 10).
+    fn scval_i128(value: i128) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&10u32.to_be_bytes());
+        let hi = (value >> 64) as i64;
+        let lo = value as u64;
+        bytes.extend_from_slice(&(hi as u64).to_be_bytes());
+        bytes.extend_from_slice(&lo.to_be_bytes());
+        bytes
+    }
+
+    /// `MinimumAmountChanged` publishes (name, old_amount, amount) as i128
+    /// topics, not addresses - they must decode and land in "old_amount" /
+    /// "amount", not be left as raw base64 XDR under "source"/"target".
+    #[test]
+    fn test_minimum_amount_changed_decodes_i128_topics() {
+        let old_b64 = base64::engine::general_purpose::STANDARD.encode(scval_i128(100));
+        let new_b64 = base64::engine::general_purpose::STANDARD.encode(scval_i128(250));
+        let raw = raw_event(serde_json::json!([
+            "MinimumAmountChanged",
+            old_b64,
+            new_b64
+        ]));
+        let event = parse_contract_event(&raw, "C1", 0).expect("must parse");
+        assert_eq!(event.data["old_amount"].as_str(), Some("100"));
+        assert_eq!(event.data["amount"].as_str(), Some("250"));
+        assert!(event.data["source"].is_null());
+        assert!(event.data["target"].is_null());
+    }
+
+    /// `decode_scval` must decode ScVal::I128 (kind 10) for a negative value.
+    #[test]
+    fn test_decode_scval_i128_negative_value() {
+        let bytes = scval_i128(-42);
+        let decoded = decode_scval(&bytes).expect("must decode i128");
+        assert_eq!(decoded.as_str(), Some("-42"));
+    }
+
     /// Deterministic ID: different tx_hash -> different id.
     #[test]
     fn test_parse_deterministic_id_different_tx_hash_different_id() {
@@ -1070,13 +1274,13 @@ mod tests {
             "topic": ["CAddressFunded"],
             "ledger": 10,
             "txHash": "aaaa0000",
-            "createdAt": "2024-01-01T00:00:00Z"
+            "ledgerClosedAt": "2024-01-01T00:00:00Z"
         });
         let raw2 = serde_json::json!({
             "topic": ["CAddressFunded"],
             "ledger": 10,
             "txHash": "bbbb1111",
-            "createdAt": "2024-01-01T00:00:00Z"
+            "ledgerClosedAt": "2024-01-01T00:00:00Z"
         });
         let id1 = parse_contract_event(&raw1, "C1", 0).unwrap().id;
         let id2 = parse_contract_event(&raw2, "C1", 0).unwrap().id;
@@ -1097,7 +1301,7 @@ mod tests {
                 "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
                 "ledger": ledger,
                 "txHash": "same-tx-hash",
-                "createdAt": "2024-06-01T12:00:00Z",
+                "ledgerClosedAt": "2024-06-01T12:00:00Z",
                 "value": null,
             })
         }
@@ -1178,7 +1382,7 @@ mod tests {
             "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
             "ledger": 10,
             "txHash": "cafebabe00000000",
-            "createdAt": "2024-06-01T12:00:00Z",
+            "ledgerClosedAt": "2024-06-01T12:00:00Z",
         });
         let id_at_0 = parse_contract_event(&raw, "C1", 0).unwrap().id;
         let id_at_7 = parse_contract_event(&raw, "C1", 7).unwrap().id;
@@ -1363,7 +1567,7 @@ mod tests {
                 "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
                 "ledger": ledger,
                 "txHash": tx_hash,
-                "createdAt": "2024-06-01T12:00:00Z",
+                "ledgerClosedAt": "2024-06-01T12:00:00Z",
                 "value": null,
             })
         }
@@ -1489,7 +1693,7 @@ mod tests {
                 "topic": ["CAddressFunded", "CASSET", "GSOURCE", "CTARGET"],
                 "ledger": ledger,
                 "txHash": tx_hash,
-                "createdAt": "2024-06-01T12:00:00Z",
+                "ledgerClosedAt": "2024-06-01T12:00:00Z",
                 "value": null,
             })
         }

@@ -16,7 +16,21 @@
  */
 
 import * as http from 'http';
+import * as crypto from 'crypto';
 import { Keypair } from '@stellar/stellar-sdk';
+
+/**
+ * Constant-time check of `provided` against `expectedToken`. `crypto.timingSafeEqual`
+ * requires equal-length buffers, so both sides are first hashed to a fixed-length
+ * digest — otherwise comparing raw, variably-sized strings would itself leak the
+ * expected token's length (and throw on mismatched lengths) before any constant-time
+ * comparison even runs.
+ */
+function constantTimeTokenEquals(provided: string, expectedToken: string): boolean {
+  const providedDigest = crypto.createHash('sha256').update(provided).digest();
+  const expectedDigest = crypto.createHash('sha256').update(expectedToken).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
+}
 
 export interface SignRequestBody {
   /** Hex-encoded 32-byte payload hash to sign. */
@@ -57,7 +71,8 @@ export function startSignerService(privateKeyHex: string, port: number, authToke
       res.end('Not Found');
       return;
     }
-    if (req.headers.authorization !== `Bearer ${authToken}`) {
+    const providedAuth = req.headers.authorization;
+    if (typeof providedAuth !== 'string' || !constantTimeTokenEquals(providedAuth, `Bearer ${authToken}`)) {
       res.writeHead(401);
       res.end('Unauthorized');
       return;

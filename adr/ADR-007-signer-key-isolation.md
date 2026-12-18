@@ -28,10 +28,13 @@ Split key custody from the relayer process:
   and exposes only `POST /sign`. Each signing operator runs their own
   instance, on infrastructure they control, and gives the main relayer their
   service's URL (`RELAYER_SIGNER_URLS`, comma-separated, in the same order as
-  the on-chain relayer registration) and the matching public keys
-  (`RELAYER_SIGNER_PUBKEYS`, in the same order). The relayer checks each
-  response against its configured key and verifies the Ed25519 signature
-  locally before counting it toward the threshold.
+  the on-chain relayer registration), the matching public keys
+  (`RELAYER_SIGNER_PUBKEYS`, in the same order), and that service's bearer
+  token (`RELAYER_SIGNER_AUTH_TOKENS`, same order, matching that signer's own
+  `SIGNER_AUTH_TOKEN`). The relayer sends `Authorization: Bearer <token>` on
+  every `/sign` call, and checks each response against its configured key and
+  verifies the Ed25519 signature locally before counting it toward the
+  threshold.
 - `{ privateKey }` nodes remain supported for local development only. The
   `RelayerService` constructor logs a loud warning whenever more than one
   in-process key is configured, since that's exactly the setup this ADR
@@ -54,10 +57,12 @@ This PR gets the signing key out of the relayer's process and gives each
 operator an independently deployable service, but it does **not** deliver
 full production-grade isolation. Left for later work:
 
-- **Transport security.** `signer-service.ts` speaks plain HTTP with no
-  authentication. It must be placed behind mTLS or a private network
-  (VPN/allow-listed security group) before being exposed to anything other
-  than a trusted operator's own infrastructure.
+- **Transport security.** `signer-service.ts` speaks plain HTTP. It now
+  requires a bearer token on every `/sign` call (`SIGNER_AUTH_TOKEN` /
+  `RELAYER_SIGNER_AUTH_TOKENS`), checked in constant time, but that is not a
+  substitute for transport encryption — it must still be placed behind mTLS
+  or a private network (VPN/allow-listed security group) before being
+  exposed to anything other than a trusted operator's own infrastructure.
 - **Signer-side threshold-request validation.** The signer currently signs
   whatever payload hash it's asked to sign. A production signer should
   independently re-derive the payload hash from the raw event (chain id, tx
