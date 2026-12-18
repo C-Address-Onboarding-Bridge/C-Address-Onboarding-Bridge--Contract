@@ -67,6 +67,13 @@ export function toSingleScVal(arg: any): xdr.ScVal {
       return value.toScVal();
     }
     if (Array.isArray(value)) {
+      // When a type is declared, let nativeToScVal encode the whole array
+      // with that type applied to every element (e.g. `i128`/`u32`) instead
+      // of recursing into toSingleScVal per-element, which would drop the
+      // declared type and fall back to default inference for each element.
+      if (type) {
+        return nativeToScVal(value, elementType ? { type, elementType } : { type });
+      }
       return xdr.ScVal.scvVec(value.map((item) => toSingleScVal(item)));
     }
     if (!type) {
