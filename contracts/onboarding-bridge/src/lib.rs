@@ -210,7 +210,25 @@ pub enum BridgeError {
     InvalidFeeBps = 56,
     /// A pending admin or fee-collector proposal has passed its expiry ledger.
     PendingTransferExpired = 57,
-    // Next free discriminant: 58. Always take the next unused value here and
+    /// `commit_fund`'s `deadline` does not leave enough time for
+    /// `COMMIT_REVEAL_MIN_DELAY_LEDGERS` to elapse before it passes, which
+    /// would create a commitment that can never be revealed.
+    DeadlineTooSoon = 58,
+    /// `fund_c_address_crosschain` was called for an asset that has no
+    /// configured per-event and/or daily cross-chain payout cap. Unlike
+    /// most limits in this contract, an unset cap here is fail-closed: an
+    /// admin must explicitly opt an asset into cross-chain payouts by
+    /// calling `set_crosschain_max_per_event` and `set_crosschain_daily_limit`
+    /// before any payout of that asset can succeed.
+    CrosschainLimitNotConfigured = 59,
+    /// A single `fund_c_address_crosschain` call's `amount` exceeds the
+    /// asset's configured per-event maximum.
+    CrosschainMaxPerEventExceeded = 60,
+    /// The aggregate of cross-chain payouts of this asset in the current
+    /// rolling 24-hour window, including this call, would exceed the
+    /// asset's configured daily cap.
+    CrosschainDailyLimitExceeded = 61,
+    // Next free discriminant: 62. Always take the next unused value here and
     // never renumber an existing variant — clients match on these values.
 }
 
@@ -311,6 +329,15 @@ pub enum DataKey {
     // Issue #1099: every asset that ever had counters or a cross-chain
     // reserve, so `emergency_migrate` can export de-whitelisted assets.
     KnownAssets,
+    // Issue #1165: fund_c_address_crosschain has no natural "source" address
+    // to key a per-source daily limit by, so these caps are keyed by asset
+    // alone and apply to the aggregate of all cross-chain payouts of that
+    // asset. Unlike SourceDailyLimit/RelayerThreshold, `0`/unset here means
+    // "not configured" and is fail-closed (rejected), not "unlimited" — see
+    // `CrosschainLimitNotConfigured`.
+    CrosschainMaxPerEvent(Address),
+    CrosschainDailyLimit(Address),
+    CrosschainDailyUsage(Address, u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +376,15 @@ const DAILY_USAGE_TTL_LEDGERS: u32 = 17_280 + 1_000;
 const UPGRADE_EXECUTION_WINDOW_LEDGERS: u32 = UPGRADE_TIMELOCK_LEDGERS;
 /// Minimum ledgers between commit_fund and reveal_fund (~25 s at 5 s/ledger).
 const COMMIT_REVEAL_MIN_DELAY_LEDGERS: u32 = 5;
+/// Conservative upper-bound estimate of real-world ledger close time, used
+/// only to translate `COMMIT_REVEAL_MIN_DELAY_LEDGERS` (a ledger *count*)
+/// into a minimum wall-clock buffer that `commit_fund` must leave before its
+/// caller-supplied `deadline` (a *timestamp*). Deliberately rounded up from
+/// the network's typical ~5 s/ledger average used elsewhere in this file, so
+/// that a deadline which is only just long enough in theory still clears
+/// `COMMIT_REVEAL_MIN_DELAY_LEDGERS` in practice under real ledger timing
+/// variance, rather than leaving a commitment that can never be revealed.
+const APPROX_LEDGER_CLOSE_TIME_SECS: u64 = 6;
 /// Ledgers a pending admin / fee-collector proposal stays acceptable (~7 days at 5 s/ledger).
 const PENDING_TRANSFER_EXPIRY_LEDGERS: u32 = 120_960;
 /// Size of the stack buffer used to hold an address's strkey while hashing it.
@@ -1733,6 +1769,97 @@ fn check_daily_limit(
     Ok(())
 }
 
+// --- Cross-chain payout cap helpers (issue #1165) ---
+//
+// fund_c_address_crosschain has no source address to key a per-source daily
+// limit by (it credits a target based on relayer attestations, not a
+// bridge-initiated withdrawal), so its only historical bound was the reserve
+// balance itself: any quorum of relayer signatures could drain an entire
+// asset's reserve in one call. These two caps close that gap. Unlike every
+// other limit in this contract, an unset (`0`) cap here is fail-closed
+// (rejected with `CrosschainLimitNotConfigured`), not "unlimited" — defaulting
+// to unlimited would just reproduce the same "admin forgot to configure it"
+// failure mode this issue exists to fix, for the single highest-severity path
+// in the contract. This intentionally does NOT add a time-delay/timelock for
+// large payouts; that is a further defense-in-depth measure (a queue/claim
+// step) that is a larger architectural change and is not implemented here.
+
+fn save_crosschain_max_per_event(env: &Env, asset: &Address, max_amount: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::CrosschainMaxPerEvent(asset.clone()), &max_amount);
+}
+
+fn read_crosschain_max_per_event(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CrosschainMaxPerEvent(asset.clone()))
+        .unwrap_or(0)
+}
+
+fn save_crosschain_daily_limit(env: &Env, asset: &Address, limit: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::CrosschainDailyLimit(asset.clone()), &limit);
+}
+
+fn read_crosschain_daily_limit(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CrosschainDailyLimit(asset.clone()))
+        .unwrap_or(0)
+}
+
+/// Sums cross-chain payout usage recorded in the rolling 24-hour window
+/// ending at `bucket`, mirroring [`rolling_window_usage`]'s bucketing scheme.
+fn crosschain_rolling_window_usage(env: &Env, asset: &Address, bucket: u64) -> i128 {
+    let mut total: i128 = 0;
+    let first = bucket.saturating_sub(DAILY_WINDOW_BUCKETS - 1);
+    for b in first..=bucket {
+        let key = DataKey::CrosschainDailyUsage(asset.clone(), b);
+        let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+        total = total.saturating_add(used);
+    }
+    total
+}
+
+/// Enforces both the per-event and rolling 24-hour daily cross-chain payout
+/// caps for `asset`, and records `amount` against the current hourly bucket.
+/// Fail-closed: either cap being unset (`0`) rejects the call rather than
+/// treating it as unlimited.
+fn check_crosschain_payout_limits(
+    env: &Env,
+    asset: &Address,
+    amount: i128,
+) -> Result<(), BridgeError> {
+    let max_per_event = read_crosschain_max_per_event(env, asset);
+    if max_per_event == 0 {
+        return Err(BridgeError::CrosschainLimitNotConfigured);
+    }
+    if amount > max_per_event {
+        return Err(BridgeError::CrosschainMaxPerEventExceeded);
+    }
+
+    let daily_limit = read_crosschain_daily_limit(env, asset);
+    if daily_limit == 0 {
+        return Err(BridgeError::CrosschainLimitNotConfigured);
+    }
+    let bucket = current_day(env);
+    let key = DataKey::CrosschainDailyUsage(asset.clone(), bucket);
+    let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+    let updated = safe_math::safe_add(used, amount)?;
+    let window_used = crosschain_rolling_window_usage(env, asset, bucket);
+    let projected = safe_math::safe_add(window_used, amount)?;
+    if projected > daily_limit {
+        return Err(BridgeError::CrosschainDailyLimitExceeded);
+    }
+    env.storage().temporary().set(&key, &updated);
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, DAILY_USAGE_TTL_LEDGERS, DAILY_USAGE_TTL_LEDGERS);
+    Ok(())
+}
+
 // --- Asset fee cap helpers ---
 
 fn save_asset_fee_cap(env: &Env, asset: &Address, max_fee_bps: u32) {
@@ -2607,6 +2734,141 @@ impl OnboardingBridge {
         );
 
         Ok(())
+    }
+
+    /// Sets the maximum gross `amount` a single `fund_c_address_crosschain`
+    /// call may pay out for `asset`.
+    ///
+    /// Issue #1165: this path has no source address to bound with
+    /// `set_source_daily_limit`, so it previously had no limit beyond the
+    /// reserve balance. Unlike that limit, `0`/unset here is **not**
+    /// "unlimited" — `fund_c_address_crosschain` rejects every call for an
+    /// asset that has no cap configured ([`BridgeError::CrosschainLimitNotConfigured`]).
+    /// Use `cap_amount` of at least `1` to opt the asset in.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset the cap applies to.
+    /// * `cap_amount` (`i128`) — Maximum gross amount per call. Must be positive.
+    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()`.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::InvalidAmount`] — `cap_amount` ≤ 0.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    ///
+    /// # Events
+    ///
+    /// * `("CrosschainMaxPerEventChanged", old_cap, cap_amount)` — data: `(admin, asset)`
+    pub fn set_crosschain_max_per_event(
+        env: Env,
+        asset: Address,
+        cap_amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if cap_amount <= 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        check_asset_whitelisted(&env, &asset)?;
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+
+        let old_cap = read_crosschain_max_per_event(&env, &asset);
+        save_crosschain_max_per_event(&env, &asset, cap_amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("CrosschainMaxPerEventChanged", old_cap, cap_amount),
+            (admin, asset),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the configured per-event cross-chain payout cap for `asset`
+    /// (`0` if none is configured, in which case `fund_c_address_crosschain`
+    /// rejects every call for this asset).
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_crosschain_max_per_event(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_crosschain_max_per_event(&env, &asset))
+    }
+
+    /// Sets the maximum aggregate `asset` volume `fund_c_address_crosschain`
+    /// may pay out across all calls in any rolling 24-hour window (hourly
+    /// buckets of 3 600 seconds, mirroring `set_source_daily_limit`).
+    ///
+    /// Issue #1165: like [`Self::set_crosschain_max_per_event`], `0`/unset
+    /// here is fail-closed, not "unlimited" — see
+    /// [`BridgeError::CrosschainLimitNotConfigured`].
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset the cap applies to.
+    /// * `limit_amount` (`i128`) — Maximum aggregate gross amount per rolling
+    ///   24-hour window. Must be positive.
+    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()`.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::InvalidAmount`] — `limit_amount` ≤ 0.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    ///
+    /// # Events
+    ///
+    /// * `("CrosschainDailyLimitChanged", old_limit, limit_amount)` — data: `(admin, asset)`
+    pub fn set_crosschain_daily_limit(
+        env: Env,
+        asset: Address,
+        limit_amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if limit_amount <= 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        check_asset_whitelisted(&env, &asset)?;
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+
+        let old_limit = read_crosschain_daily_limit(&env, &asset);
+        save_crosschain_daily_limit(&env, &asset, limit_amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("CrosschainDailyLimitChanged", old_limit, limit_amount),
+            (admin, asset),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the configured rolling 24-hour cross-chain payout cap for
+    /// `asset` (`0` if none is configured, in which case
+    /// `fund_c_address_crosschain` rejects every call for this asset).
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_crosschain_daily_limit(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_crosschain_daily_limit(&env, &asset))
     }
 
     /// Returns the daily transfer limit for a `(source, asset)` pair.
@@ -4827,8 +5089,16 @@ impl OnboardingBridge {
     /// Returns the fee tier that currently applies to `source`, based on their
     /// cumulative bridged volume.
     ///
-    /// If no tier matches, returns a synthetic default tier using the global
-    /// fee rate, covering the full volume range.
+    /// The returned `min_volume`/`max_volume` describe the matched tier's
+    /// boundaries (or the full range `[0, i128::MAX]` if no tier matches),
+    /// but `fee_bps` is the *effective* rate actually charged by the funding
+    /// paths — i.e. the tier's rate after the global fee floor and the
+    /// per-asset fee cap are applied, identical to what [`Self::query_effective_fee`]
+    /// would compute for this `source`/`asset` pair. The raw, unclamped tier
+    /// rate is never returned here, since a caller displaying this value as
+    /// "your fee" would otherwise see a number higher than what is actually
+    /// charged whenever the global rate or the asset's fee cap is lower than
+    /// the matched tier's own `fee_bps`.
     ///
     /// # Arguments
     ///
@@ -4844,11 +5114,20 @@ impl OnboardingBridge {
         asset: Address,
     ) -> Result<FeeTier, BridgeError> {
         check_initialized(&env)?;
-        Ok(find_current_tier(&env, &source, &asset).unwrap_or(FeeTier {
+        let global_fee_bps = read_fee_bps(&env);
+        let tier = find_current_tier(&env, &source, &asset).unwrap_or(FeeTier {
             min_volume: 0,
             max_volume: i128::MAX,
-            fee_bps: read_fee_bps(&env),
-        }))
+            fee_bps: global_fee_bps,
+        });
+        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
+        let cap = read_asset_fee_cap(&env, &asset);
+        let effective_fee_bps = tiered_fee_bps.min(cap);
+        Ok(FeeTier {
+            min_volume: tier.min_volume,
+            max_volume: tier.max_volume,
+            fee_bps: effective_fee_bps,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -5001,6 +5280,15 @@ impl OnboardingBridge {
     /// * [`BridgeError::InvalidAddress`] — A strkey exceeds `MAX_STRKEY_LEN` (64) bytes.
     /// * [`BridgeError::InsufficientCrossChainReserve`] — The reserve cannot
     ///   cover the gross `amount`.
+    /// * [`BridgeError::CrosschainLimitNotConfigured`] — `asset` has no
+    ///   per-event and/or daily cross-chain payout cap configured; an admin
+    ///   must set both via `set_crosschain_max_per_event` and
+    ///   `set_crosschain_daily_limit` before this asset can be paid out
+    ///   cross-chain.
+    /// * [`BridgeError::CrosschainMaxPerEventExceeded`] — `amount` exceeds
+    ///   the asset's configured per-event cap.
+    /// * [`BridgeError::CrosschainDailyLimitExceeded`] — This call would push
+    ///   the asset's rolling 24-hour cross-chain payout total over its cap.
     ///
     /// # Events
     ///
@@ -5021,6 +5309,14 @@ impl OnboardingBridge {
     /// submitting the same signature twice only counts once toward the
     /// threshold; duplicates are rejected with
     /// [`BridgeError::DuplicateRelayerSignature`].
+    /// Every call is bounded by a per-event maximum and a rolling 24-hour
+    /// aggregate cap on this asset's total cross-chain payout volume (see
+    /// `set_crosschain_max_per_event` / `set_crosschain_daily_limit`), so a
+    /// compromised or colluding relayer quorum cannot empty an asset's
+    /// entire reserve in a single call or a short burst of calls. These caps
+    /// must be explicitly configured per asset — an asset with no cap set is
+    /// rejected rather than treated as unlimited. This does not add a
+    /// time-delay for large payouts; it only bounds their size and rate.
     pub fn fund_c_address_crosschain(
         env: Env,
         chain_id: u32,
@@ -5038,6 +5334,10 @@ impl OnboardingBridge {
         }
         check_access(&env, &target)?;
         check_asset_whitelisted(&env, &asset)?;
+        // Issue #1165: bound this path's exposure before doing any signature
+        // verification work — a quorum of valid relayer signatures alone
+        // previously had no limit beyond the reserve balance.
+        check_crosschain_payout_limits(&env, &asset, amount)?;
         let threshold = relayer_threshold(&env);
         if threshold == 0 || relayer_count(&env) == 0 {
             return Err(BridgeError::BelowThreshold);
@@ -5100,6 +5400,19 @@ impl OnboardingBridge {
                 return Err(BridgeError::DuplicateRelayerSignature);
             }
             seen.push_back(sig.pubkey.clone());
+            // Issue #1164 considered switching this to the host's
+            // `env.crypto().ed25519_verify`, which is metered (unlike this
+            // guest-side dalek call) and so would show up correctly in gas
+            // benchmarks. It is intentionally NOT used here: that host
+            // function panics on an invalid signature rather than returning
+            // a `Result` (see `soroban_sdk::crypto::Crypto::ed25519_verify`'s
+            // own "Panics" doc), which is exactly the unrecoverable-trap
+            // behavior issue #796 moved this contract away from. A single
+            // bad signature in `sigs` would abort the whole call with a
+            // generic host trap instead of this `MetaTxInvalidSignature`
+            // error. Benchmarking this call accurately therefore requires
+            // measuring the compiled contract WASM (see `benchmarks.rs`'s
+            // `register_bridge_wasm`), not switching verification backends.
             let verifying_key = VerifyingKey::from_bytes(&sig.pubkey.to_array())
                 .map_err(|_| BridgeError::MetaTxInvalidSignature)?;
             let signature = Signature::from_bytes(&sig.signature.to_array());
@@ -6219,6 +6532,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::ContractPaused`] — Contract is paused.
     /// * [`BridgeError::TransactionExpired`] — `deadline` is in the past.
+    /// * [`BridgeError::DeadlineTooSoon`] — `deadline` does not leave enough
+    ///   time for `COMMIT_REVEAL_MIN_DELAY_LEDGERS` to elapse before it passes.
     /// * [`BridgeError::AddressBlocked`] — `target` is on the blocklist.
     /// * [`BridgeError::AddressNotAllowlisted`] — Allowlist mode on and `target`
     ///   is not allowlisted.
@@ -6240,6 +6555,17 @@ impl OnboardingBridge {
         check_not_paused(&env)?;
         if env.ledger().timestamp() >= deadline {
             return Err(BridgeError::TransactionExpired);
+        }
+        // reveal_fund additionally requires COMMIT_REVEAL_MIN_DELAY_LEDGERS to
+        // elapse before it will accept a reveal. A deadline that doesn't leave
+        // room for that delay would create a commitment that can never be
+        // revealed: every attempt fails CommitmentNotMatured until the
+        // deadline passes, then immediately starts failing CommitmentExpired.
+        // Reject such deadlines up front instead.
+        let min_reveal_window =
+            (COMMIT_REVEAL_MIN_DELAY_LEDGERS as u64).saturating_mul(APPROX_LEDGER_CLOSE_TIME_SECS);
+        if deadline < env.ledger().timestamp().saturating_add(min_reveal_window) {
+            return Err(BridgeError::DeadlineTooSoon);
         }
         check_access(&env, &target)?;
         check_asset_whitelisted(&env, &asset)?;
@@ -6895,6 +7221,10 @@ impl OnboardingBridge {
 
         let payload_hash: BytesN<32> = env.crypto().sha256(&payload).into();
 
+        // See the matching comment in `fund_c_address_crosschain`: this stays
+        // on guest-side dalek rather than the host's `ed25519_verify`
+        // intentionally, because that host function panics on an invalid
+        // signature instead of returning a `Result` (issue #1164 /  #796).
         let verifying_key = VerifyingKey::from_bytes(&pubkey.to_array())
             .map_err(|_| BridgeError::MetaTxInvalidSignature)?;
         let signature = Signature::from_bytes(&signature.to_array());
