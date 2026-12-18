@@ -4228,6 +4228,102 @@ mod timelocked_tests {
             Err(Ok(BridgeError::TimelockClaimBatchTooLarge))
         );
     }
+
+    #[test]
+    fn test_linear_vesting_releases_only_vested_amount_and_drains_finally() {
+        let env = Env::default();
+        env.ledger().set_timestamp(9_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked_with_vesting(
+            &user,
+            &target,
+            &token_id,
+            &1_000i128,
+            &9_010u64,
+            &0u64,
+            &9_020u64,
+            &None,
+            &None,
+        );
+
+        advance_ledger_time(&env, 9_010);
+        bridge.claim_timelocked(&id);
+        let halfway = bridge.query_timelocked(&id);
+        assert_eq!(halfway.claimed_amount, 500);
+        assert!(!halfway.claimed);
+        assert_eq!(check_balance(&env, &token_id, &target), 495);
+
+        advance_ledger_time(&env, 9_020);
+        bridge.claim_timelocked(&id);
+        let completed = bridge.query_timelocked(&id);
+        assert_eq!(completed.claimed_amount, 1_000);
+        assert!(completed.claimed);
+        assert_eq!(check_balance(&env, &token_id, &target), 990);
+        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0);
+    }
+
+    #[test]
+    fn test_cancel_vested_timelock_refunds_only_unclaimed_amount() {
+        let env = Env::default();
+        env.ledger().set_timestamp(10_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked_with_vesting(
+            &user,
+            &target,
+            &token_id,
+            &1_000i128,
+            &10_015u64,
+            &0u64,
+            &10_020u64,
+            &None,
+            &None,
+        );
+
+        advance_ledger_time(&env, 10_010);
+        bridge.claim_timelocked(&id);
+        advance_ledger_time(&env, 10_012);
+        bridge.cancel_timelocked(&id);
+
+        let entry = bridge.query_timelocked(&id);
+        assert_eq!(entry.claimed_amount, 500);
+        assert!(entry.cancelled);
+        assert_eq!(check_balance(&env, &token_id, &user), 9_500);
+        assert_eq!(check_balance(&env, &token_id, &target), 495);
+        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0);
+    }
+
+    #[test]
+    fn test_reclaim_vested_timelock_refunds_only_unclaimed_amount() {
+        let env = Env::default();
+        env.ledger().set_timestamp(11_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let release_time = 11_010u64;
+        let id = bridge.fund_c_address_timelocked_with_vesting(
+            &user,
+            &target,
+            &token_id,
+            &1_000i128,
+            &release_time,
+            &0u64,
+            &11_020u64,
+            &None,
+            &None,
+        );
+
+        advance_ledger_time(&env, 11_015);
+        bridge.claim_timelocked(&id);
+        advance_ledger_time(&env, 11_020 + 365 * 86_400);
+        bridge.reclaim_timelocked(&id);
+
+        let entry = bridge.query_timelocked(&id);
+        assert_eq!(entry.claimed_amount, 750);
+        assert!(entry.cancelled);
+        assert_eq!(check_balance(&env, &token_id, &user), 9_250);
+        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0);
+    }
 }
 
 /********** Commit-reveal funding tests **********/

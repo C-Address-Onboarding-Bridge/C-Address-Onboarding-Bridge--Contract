@@ -313,6 +313,7 @@ pub enum DataKey {
     // Issue #1099: every asset that ever had counters or a cross-chain
     // reserve, so `emergency_migrate` can export de-whitelisted assets.
     KnownAssets,
+    TimelockVesting(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -497,13 +498,14 @@ pub struct RelayerSig {
 pub struct TimelockEntry {
     /// The address that deposited the tokens.
     pub source: Address,
-    /// The address that will receive the net amount after `release_time`.
+    /// The address that will receive net amounts as they are claimed.
     pub target: Address,
     /// The token contract address.
     pub asset: Address,
     /// Gross amount deposited (fee is deducted at claim time).
     pub amount: i128,
-    /// Unix timestamp (seconds) after which `claim_timelocked` may be called.
+    /// Unix timestamp (seconds) when cancellation ends and reclaim grace starts
+    /// for legacy entries.
     pub release_time: u64,
     /// Unix timestamp (seconds) before which nothing may be claimed. `0` means
     /// no cliff: vesting starts at deposit time.
@@ -517,25 +519,28 @@ pub struct TimelockEntry {
     pub cancelled: bool,
 }
 
-/// Gross amount of `entry` that has vested at `now`.
-///
-/// Vesting is linear between `cliff_time` (or the deposit time when
-/// `cliff_time == 0`) and `release_time`. Before the cliff nothing has vested;
-/// at or after `release_time` the whole amount has vested.
-fn vested_amount(entry: &TimelockEntry, now: u64) -> i128 {
-    if now >= entry.release_time {
-        return entry.amount;
+/// Gross amount vested at `now` for a stored linear schedule.
+fn vested_amount(
+    amount: i128,
+    start: u64,
+    end: u64,
+    now: u64,
+) -> Result<i128, BridgeError> {
+    if end <= start {
+        return Err(BridgeError::InvalidReleaseTime);
     }
-    let start = entry.cliff_time;
-    if start == 0 || now < start {
-        return 0;
+    if now <= start {
+        return Ok(0);
     }
+    if now >= end {
+        return Ok(amount);
+    }
+
     let elapsed = (now - start) as i128;
-    let duration = (entry.release_time - start) as i128;
-    if duration <= 0 {
-        return entry.amount;
-    }
-    entry.amount * elapsed / duration
+    let duration = (end - start) as i128;
+    let whole = safe_math::safe_mul(amount / duration, elapsed)?;
+    let fraction = safe_math::safe_mul(amount % duration, elapsed)? / duration;
+    safe_math::safe_add(whole, fraction)
 }
 
 /// A scheduled WASM upgrade waiting for its timelock to elapse.
@@ -884,6 +889,99 @@ fn read_timelock_entry(env: &Env, id: u64) -> Option<TimelockEntry> {
     env.storage().persistent().get(&DataKey::Timelock(id))
 }
 
+fn read_timelock_vesting(env: &Env, id: u64) -> Option<(u64, u64)> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TimelockVesting(id))
+}
+
+fn fund_timelocked_inner(
+    env: &Env,
+    source: Address,
+    target: Address,
+    asset: Address,
+    amount: i128,
+    release_time: u64,
+    cliff_time: u64,
+    vesting_end: Option<u64>,
+    nonce: Option<u64>,
+    deadline: Option<u64>,
+) -> Result<u64, BridgeError> {
+    check_initialized(env)?;
+    check_not_paused(env)?;
+
+    if let Some(dl) = deadline {
+        if env.ledger().timestamp() > dl {
+            return Err(BridgeError::TransactionExpired);
+        }
+    }
+    if amount <= 0 || amount < read_minimum_amount(env) {
+        return Err(BridgeError::InvalidAmount);
+    }
+    let now = env.ledger().timestamp();
+    let maximum_time = now.saturating_add(MAX_TIMELOCK_DELAY_SECONDS);
+    let invalid_vesting_end = match vesting_end {
+        Some(end) => {
+            let start = if cliff_time == 0 { now } else { cliff_time };
+            end <= release_time || end > maximum_time || end <= start
+        }
+        None => false,
+    };
+    if release_time <= now
+        || release_time > maximum_time
+        || (cliff_time > 0 && cliff_time > release_time)
+        || invalid_vesting_end
+    {
+        return Err(BridgeError::InvalidReleaseTime);
+    }
+
+    check_access(env, &target)?;
+    check_asset_whitelisted(env, &asset)?;
+    check_daily_limit(env, &source, &asset, amount)?;
+
+    source.require_auth();
+    consume_nonce(env, &source, nonce)?;
+
+    let token_client = token::Client::new(env, &asset);
+    token_client.transfer(&source, &env.current_contract_address(), &amount);
+
+    let id = next_timelock_id(env);
+    save_timelock_entry(
+        env,
+        id,
+        &TimelockEntry {
+            source: source.clone(),
+            target: target.clone(),
+            asset: asset.clone(),
+            amount,
+            release_time,
+            cliff_time,
+            claimed_amount: 0,
+            claimed: false,
+            cancelled: false,
+        },
+    );
+    if let Some(end) = vesting_end {
+        let start = if cliff_time == 0 { now } else { cliff_time };
+        env.storage()
+            .persistent()
+            .set(&DataKey::TimelockVesting(id), &(start, end));
+    }
+    increment_locked_timelock(env, &asset, amount)?;
+    increment_user_deposit(env, &source, &asset, amount)?;
+    increment_source_bridged_volume(env, &source, &asset, amount)?;
+    if source != target {
+        mint_loyalty_tokens(env, &source, amount);
+    }
+    extend_instance_ttl(env);
+
+    env.events().publish(
+        ("TimelockCreated", source, target),
+        (id, amount, asset, release_time, cliff_time),
+    );
+    Ok(id)
+}
+
 fn claim_timelocked_inner(env: &Env, id: u64) -> Result<(), BridgeError> {
     check_initialized(env)?;
     check_recovery_allowed(env)?;
@@ -892,26 +990,43 @@ fn claim_timelocked_inner(env: &Env, id: u64) -> Result<(), BridgeError> {
     if entry.claimed || entry.cancelled {
         return Err(BridgeError::Unauthorized);
     }
-    if env.ledger().timestamp() < entry.release_time {
+    let now = env.ledger().timestamp();
+    let vesting = read_timelock_vesting(env, id);
+    let vested = if let Some((start, end)) = vesting {
+        if now < start {
+            return Err(BridgeError::TimelockNotMatured);
+        }
+        vested_amount(entry.amount, start, end, now)?
+    } else {
+        if now < entry.release_time {
+            return Err(BridgeError::TimelockNotMatured);
+        }
+        entry.amount
+    };
+    let claim_amount = safe_math::safe_sub(vested, entry.claimed_amount)?;
+    if claim_amount <= 0 {
         return Err(BridgeError::TimelockNotMatured);
     }
     entry.target.require_auth();
 
-    entry.claimed = true;
+    entry.claimed_amount = vested;
+    entry.claimed = vested == entry.amount;
     save_timelock_entry(env, id, &entry);
 
-    let global_fee_bps = read_fee_bps(env);
-    let tiered_fee_bps = get_tiered_fee_bps(env, &entry.source, &entry.asset, global_fee_bps);
-    let effective_fee_bps = get_effective_fee_bps(env, &entry.asset, tiered_fee_bps);
-    let fee = calculate_fee(entry.amount, effective_fee_bps)?;
-    let net_amount = safe_math::safe_sub(entry.amount, fee)?;
+    let (_, fee, net_amount) =
+        calculate_effective_fee(env, &entry.source, &entry.asset, claim_amount)?;
 
-    decrement_locked_timelock(env, &entry.asset, entry.amount)?;
+    decrement_locked_timelock(env, &entry.asset, claim_amount)?;
     if net_amount > 0 {
         let token_client = token::Client::new(env, &entry.asset);
         token_client.transfer(&env.current_contract_address(), &entry.target, &net_amount);
     }
     update_asset_counters(env, &entry.asset, fee, net_amount)?;
+    if entry.claimed {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockVesting(id));
+    }
     extend_instance_ttl(env);
 
     env.events().publish(
@@ -5447,6 +5562,8 @@ impl OnboardingBridge {
     /// Transfers `amount` from `source` into the contract immediately. The
     /// tokens remain locked until `release_time`, at which point `target` may
     /// call `claim_timelocked` to receive the net amount (after fee deduction).
+    /// This entry point releases the full amount in one claim; use
+    /// `fund_c_address_timelocked_with_vesting` for linear vesting.
     ///
     /// # Arguments
     ///
@@ -5466,10 +5583,7 @@ impl OnboardingBridge {
     ///
     /// # Vesting
     ///
-    /// The gross `amount` vests linearly between `cliff_time` (or the deposit
-    /// timestamp when `cliff_time == 0`) and `release_time`. `claim_timelocked`
-    /// may be called repeatedly to release the vested portion; the fee is
-    /// charged on each released portion.
+    /// The legacy entry point retains its one-time release behavior.
     ///
     /// # Authorization
     ///
@@ -5522,73 +5636,59 @@ impl OnboardingBridge {
         deadline: Option<u64>,
     ) -> Result<u64, BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
-        check_initialized(&env)?;
-        check_not_paused(&env)?;
-
-        if let Some(dl) = deadline {
-            if env.ledger().timestamp() > dl {
-                return Err(BridgeError::TransactionExpired);
-            }
-        }
-        if amount <= 0 || amount < read_minimum_amount(&env) {
-            return Err(BridgeError::InvalidAmount);
-        }
-        let now = env.ledger().timestamp();
-        if release_time <= now
-            || release_time > now.saturating_add(MAX_TIMELOCK_DELAY_SECONDS)
-            || (cliff_time > 0 && cliff_time > release_time)
-        {
-            return Err(BridgeError::InvalidReleaseTime);
-        }
-
-        check_access(&env, &target)?;
-        check_asset_whitelisted(&env, &asset)?;
-        check_daily_limit(&env, &source, &asset, amount)?;
-
-        source.require_auth();
-        consume_nonce(&env, &source, nonce)?;
-
-        let token_client = token::Client::new(&env, &asset);
-        token_client.transfer(&source, &env.current_contract_address(), &amount);
-
-        let id = next_timelock_id(&env);
-        save_timelock_entry(
+        fund_timelocked_inner(
             &env,
-            id,
-            &TimelockEntry {
-                source: source.clone(),
-                target: target.clone(),
-                asset: asset.clone(),
-                amount,
-                release_time,
-                cliff_time,
-                claimed_amount: 0,
-                claimed: false,
-                cancelled: false,
-            },
-        );
-        increment_locked_timelock(&env, &asset, amount)?;
-        increment_user_deposit(&env, &source, &asset, amount)?;
-        // Volume is credited at deposit time (when `source` is known and
-        // authorises the call) so the tier applies to the claim.
-        increment_source_bridged_volume(&env, &source, &asset, amount)?;
-        if source != target {
-            mint_loyalty_tokens(&env, &source, amount);
-        }
-        extend_instance_ttl(&env);
-
-        env.events().publish(
-            ("TimelockCreated", source, target),
-            (id, amount, asset, release_time, cliff_time),
-        );
-        Ok(id)
+            source,
+            target,
+            asset,
+            amount,
+            release_time,
+            cliff_time,
+            None,
+            nonce,
+            deadline,
+        )
     }
 
-    /// Claims a matured timelock entry, releasing the net tokens to `target`.
+    /// Creates a linear vesting entry whose gross amount vests between
+    /// `cliff_time` (or deposit time when zero) and `vesting_end`.
     ///
-    /// The effective fee at the time of claiming is deducted from `amount` and
-    /// the net is transferred to `target`. The timelock entry is marked
-    /// `claimed = true` to prevent double-claims.
+    /// Claims may begin at the vesting start, but cannot release more than has
+    /// vested. `release_time` remains the cancellation boundary; reclaim grace
+    /// starts at `vesting_end`.
+    pub fn fund_c_address_timelocked_with_vesting(
+        env: Env,
+        source: Address,
+        target: Address,
+        asset: Address,
+        amount: i128,
+        release_time: u64,
+        cliff_time: u64,
+        vesting_end: u64,
+        nonce: Option<u64>,
+        deadline: Option<u64>,
+    ) -> Result<u64, BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        fund_timelocked_inner(
+            &env,
+            source,
+            target,
+            asset,
+            amount,
+            release_time,
+            cliff_time,
+            Some(vesting_end),
+            nonce,
+            deadline,
+        )
+    }
+
+    /// Claims the newly vested portion of a timelock entry, releasing net
+    /// tokens to `target`.
+    ///
+    /// The effective fee at the time of claiming is deducted from the released
+    /// gross amount. Partial claims update `claimed_amount`; the entry is marked
+    /// `claimed = true` once its full amount has been released.
     ///
     /// # Arguments
     ///
@@ -5603,7 +5703,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::ContractPaused`] — Contract is paused and not deactivated.
     /// * [`BridgeError::TimelockNotFound`] — No entry exists for `id`.
-    /// * [`BridgeError::TimelockNotMatured`] — `release_time` has not passed yet.
+    /// * [`BridgeError::TimelockNotMatured`] — No newly vested amount is
+    ///   available to claim.
     /// * [`BridgeError::Unauthorized`] — The entry has already been claimed.
     ///
     /// # Events
@@ -5612,7 +5713,7 @@ impl OnboardingBridge {
     ///
     /// # Security Considerations
     ///
-    /// The `claimed` flag is persisted before the token transfer. Because
+    /// The updated claimed amount is persisted before the token transfer. Because
     /// Soroban execution is single-threaded within a ledger, this effectively
     /// prevents re-entrancy. The fee rate is the **current** global rate at
     /// claim time, which may differ from the rate at deposit time, reduced by
@@ -5640,8 +5741,8 @@ impl OnboardingBridge {
         Ok(())
     }
 
-    /// Cancels an unclaimed timelock entry before its `release_time` and
-    /// refunds the gross amount to `source`.
+    /// Cancels a timelock entry before its `release_time` and refunds the
+    /// remaining gross amount to `source`.
     ///
     /// # Arguments
     ///
@@ -5676,24 +5777,31 @@ impl OnboardingBridge {
             return Err(BridgeError::TimelockNotMatured);
         }
         entry.source.require_auth();
+        let refund_amount = safe_math::safe_sub(entry.amount, entry.claimed_amount)?;
 
         entry.cancelled = true;
         save_timelock_entry(&env, id, &entry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockVesting(id));
 
-        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
-        let token_client = token::Client::new(&env, &entry.asset);
-        token_client.transfer(&env.current_contract_address(), &entry.source, &entry.amount);
+        decrement_locked_timelock(&env, &entry.asset, refund_amount)?;
+        if refund_amount > 0 {
+            let token_client = token::Client::new(&env, &entry.asset);
+            token_client.transfer(&env.current_contract_address(), &entry.source, &refund_amount);
+        }
         extend_instance_ttl(&env);
 
         env.events().publish(
             ("TimelockCancelled", entry.source.clone()),
-            (id, entry.amount, entry.asset.clone()),
+            (id, refund_amount, entry.asset.clone()),
         );
         Ok(())
     }
 
-    /// Reclaims an unclaimed timelock entry after `release_time + RECLAIM_GRACE_SECONDS`,
-    /// refunding the gross amount to `source`.
+    /// Reclaims the remaining gross amount after the reclaim grace period.
+    /// For linear entries, the period starts at `vesting_end`; for legacy
+    /// entries, it starts at `release_time`.
     ///
     /// # Arguments
     ///
@@ -5723,25 +5831,32 @@ impl OnboardingBridge {
         if entry.claimed || entry.cancelled {
             return Err(BridgeError::Unauthorized);
         }
-        let reclaimable_at = entry
-            .release_time
+        let reclaimable_at = read_timelock_vesting(&env, id)
+            .map(|(_, end)| end)
+            .unwrap_or(entry.release_time)
             .saturating_add(RECLAIM_GRACE_SECONDS);
         if env.ledger().timestamp() < reclaimable_at {
             return Err(BridgeError::TimelockNotMatured);
         }
         entry.source.require_auth();
+        let refund_amount = safe_math::safe_sub(entry.amount, entry.claimed_amount)?;
 
         entry.cancelled = true;
         save_timelock_entry(&env, id, &entry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockVesting(id));
 
-        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
-        let token_client = token::Client::new(&env, &entry.asset);
-        token_client.transfer(&env.current_contract_address(), &entry.source, &entry.amount);
+        decrement_locked_timelock(&env, &entry.asset, refund_amount)?;
+        if refund_amount > 0 {
+            let token_client = token::Client::new(&env, &entry.asset);
+            token_client.transfer(&env.current_contract_address(), &entry.source, &refund_amount);
+        }
         extend_instance_ttl(&env);
 
         env.events().publish(
             ("TimelockReclaimed", entry.source.clone()),
-            (id, entry.amount, entry.asset.clone()),
+            (id, refund_amount, entry.asset.clone()),
         );
         Ok(())
     }
@@ -5895,7 +6010,11 @@ impl OnboardingBridge {
             return Err(BridgeError::TimelockNotFound);
         }
         let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
-        let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
+        let mut actual_ttl = extend_persistent_key(&env, &key, max_ttl);
+        let vesting_key = DataKey::TimelockVesting(id);
+        if env.storage().persistent().has(&vesting_key) {
+            actual_ttl = extend_persistent_key(&env, &vesting_key, max_ttl);
+        }
         env.events()
             .publish(("TimelockTtlExtended",), (id, actual_ttl));
         Ok(())
