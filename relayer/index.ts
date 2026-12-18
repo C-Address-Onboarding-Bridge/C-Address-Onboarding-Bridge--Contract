@@ -53,10 +53,11 @@ export interface ChainListener {
  *
  * Two shapes are supported:
  *
- * - `{ signerUrl, expectedPubkey }` (recommended): the key never enters this process. The
- *   relayer POSTs the payload hash to an independent signer service — run by
+ * - `{ signerUrl, expectedPubkey, authToken }` (recommended): the key never enters this
+ *   process. The relayer POSTs the payload hash to an independent signer service — run by
  *   the operator that owns that key, on its own host/process — and receives
- *   back a signature. See `relayer/signer-service.ts` and
+ *   back a signature. `authToken` must match that service's own `SIGNER_AUTH_TOKEN`
+ *   (see `relayer/signer-service.ts`) or every call is rejected with 401. See
  *   `adr/ADR-007-signer-key-isolation.md`.
  * - `{ privateKey }` (legacy/dev only): the key is loaded directly into this
  *   process. Kept for local development and backwards compatibility, but
@@ -66,7 +67,7 @@ export interface ChainListener {
  */
 export type RelayerNodeConfig =
   | { privateKey: string; signerUrl?: undefined }
-  | { signerUrl: string; expectedPubkey: string; privateKey?: undefined };
+  | { signerUrl: string; expectedPubkey: string; authToken: string; privateKey?: undefined };
 
 /** Timeout for a remote signer HTTP call, in ms. */
 const SIGNER_REQUEST_TIMEOUT_MS = 5_000;
@@ -78,17 +79,24 @@ const SIGNER_REQUEST_TIMEOUT_MS = 5_000;
 async function requestRemoteSignature(
   signerUrl: string,
   expectedPubkey: string,
+  authToken: string,
   payloadHash: Buffer,
 ): Promise<RelayerSig> {
   if (!/^[0-9a-f]{64}$/i.test(expectedPubkey)) {
     throw new Error(`signer at ${signerUrl} has an invalid expectedPubkey configuration`);
+  }
+  if (!authToken) {
+    throw new Error(`signer at ${signerUrl} has no authToken configured`);
   }
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), SIGNER_REQUEST_TIMEOUT_MS);
   try {
     const res = await fetch(`${signerUrl.replace(/\/$/, '')}/sign`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${authToken}`,
+      },
       body: JSON.stringify({ payloadHash: payloadHash.toString('hex') }),
       signal: controller.signal,
     });
@@ -118,7 +126,7 @@ async function requestRemoteSignature(
 /** Sign the payload hash with a single node, using whichever custody mode it's configured for. */
 async function signWithNode(node: RelayerNodeConfig, payloadHash: Buffer): Promise<RelayerSig> {
   if (node.signerUrl !== undefined) {
-    return requestRemoteSignature(node.signerUrl, node.expectedPubkey, payloadHash);
+    return requestRemoteSignature(node.signerUrl, node.expectedPubkey, node.authToken, payloadHash);
   }
   return signPayload(node.privateKey!, payloadHash);
 }
@@ -1608,9 +1616,11 @@ export async function test_signer_url_node_signs_via_remote_call_not_local_key()
   const expectedPubkey = signPayload(seed, Buffer.alloc(32)).pubkey;
   let calledUrl = '';
   let sentBody: any = null;
+  let sentHeaders: any = null;
   (globalThis as any).fetch = async (url: string, opts: any) => {
     calledUrl = url;
     sentBody = JSON.parse(opts.body);
+    sentHeaders = opts.headers;
     const sig = signPayload(seed, Buffer.from(sentBody.payloadHash, 'hex'));
     return {
       ok: true,
@@ -1622,7 +1632,7 @@ export async function test_signer_url_node_signs_via_remote_call_not_local_key()
     let capturedSigCount = 0;
     const service = makeTestService({
       threshold: 1,
-      nodes: [{ signerUrl: 'http://signer-a.internal:4000', expectedPubkey }],
+      nodes: [{ signerUrl: 'http://signer-a.internal:4000', expectedPubkey, authToken: 'test-token-a' }],
       fundCrosschain: async (options: CrossChainFundOptions) => {
         capturedSigCount = options.sigs.length;
         return { status: 'pending', hash: 'hash' };
@@ -1634,6 +1644,7 @@ export async function test_signer_url_node_signs_via_remote_call_not_local_key()
     assertEqual(calledUrl, 'http://signer-a.internal:4000/sign', 'should POST to the configured signer service');
     assert(typeof sentBody.payloadHash === 'string', 'request body must carry the payload hash, never a private key');
     assertEqual(capturedSigCount, 1, 'the remote signature should reach the SDK call');
+    assertEqual(sentHeaders?.Authorization, 'Bearer test-token-a', 'the configured bearer token must be sent to the signer service');
   } finally {
     (globalThis as any).fetch = originalFetch;
   }
@@ -1655,7 +1666,7 @@ export async function test_mixed_signer_url_and_private_key_nodes_meet_threshold
     let calls = 0;
     const service = makeTestService({
       threshold: 2,
-      nodes: [{ signerUrl: 'http://signer-b.internal:4000', expectedPubkey }, { privateKey: '05'.repeat(32) }],
+      nodes: [{ signerUrl: 'http://signer-b.internal:4000', expectedPubkey, authToken: 'test-token-b' }, { privateKey: '05'.repeat(32) }],
       fundCrosschain: async () => {
         calls += 1;
         return { status: 'pending', hash: 'hash' };
@@ -1688,9 +1699,9 @@ export async function test_failed_signer_does_not_block_threshold_met(): Promise
     const service = makeTestService({
       threshold: 2,
       nodes: [
-        { signerUrl: 'http://signer-a.internal:4000', expectedPubkey: pubA },
-        { signerUrl: 'http://signer-b.internal:4000', expectedPubkey: pubB },
-        { signerUrl: 'http://signer-fails.internal:4000', expectedPubkey: pubC },
+        { signerUrl: 'http://signer-a.internal:4000', expectedPubkey: pubA, authToken: 'test-token-a' },
+        { signerUrl: 'http://signer-b.internal:4000', expectedPubkey: pubB, authToken: 'test-token-b' },
+        { signerUrl: 'http://signer-fails.internal:4000', expectedPubkey: pubC, authToken: 'test-token-c' },
       ],
       fundCrosschain: async () => {
         calls += 1;
@@ -1721,7 +1732,7 @@ export async function test_invalid_remote_signature_is_dropped_when_threshold_is
     const service = makeTestService({
       threshold: 1,
       nodes: [
-        { signerUrl: 'http://signer-bad.internal:4000', expectedPubkey },
+        { signerUrl: 'http://signer-bad.internal:4000', expectedPubkey, authToken: 'test-token-bad' },
         { privateKey: '05'.repeat(32) },
       ],
       fundCrosschain: async (options: CrossChainFundOptions) => {
@@ -3072,6 +3083,7 @@ if (require.main === module) {
         ? env.relayerSignerUrls.map((signerUrl, index) => ({
           signerUrl,
           expectedPubkey: (process.env.RELAYER_SIGNER_PUBKEYS ?? '').split(',')[index]?.trim() ?? '',
+          authToken: (process.env.RELAYER_SIGNER_AUTH_TOKENS ?? '').split(',')[index]?.trim() ?? '',
         }))
         : env.relayerPrivateKeys.map((privateKey) => ({ privateKey })),
       listeners: [
