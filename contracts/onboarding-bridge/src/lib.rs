@@ -1638,6 +1638,11 @@ fn save_relayer_threshold(env: &Env, threshold: u32) {
 
 /// Derives the replay-protection nonce for a cross-chain event:
 /// `sha256(chain_id_be4 || tx_hash)`.
+///
+/// `tx_hash` here is NOT required to be the raw on-chain transaction hash —
+/// see the `tx_hash` parameter doc on [`OnboardingBridge::fund_c_address_crosschain`]
+/// for why callers must pass a value unique per deposit *event*, not per
+/// transaction.
 fn derive_crosschain_nonce(env: &Env, chain_id: u32, tx_hash: &BytesN<32>) -> BytesN<32> {
     let mut preimage = soroban_sdk::Bytes::new(env);
     preimage.extend_from_array(&chain_id.to_be_bytes());
@@ -4967,7 +4972,28 @@ impl OnboardingBridge {
     ///
     /// * `chain_id` (`u32`) — Numeric source-chain ID (e.g. 1 = Ethereum mainnet,
     ///   101 = Solana mainnet).
-    /// * `tx_hash` (`BytesN<32>`) — The 32-byte hash of the source-chain transaction.
+    /// * `tx_hash` (`BytesN<32>`) — A 32-byte identifier that must be unique
+    ///   per source-chain *deposit event*, not per source-chain transaction.
+    ///   A single source-chain transaction can emit multiple deposit events
+    ///   (several `BridgeFund` logs, or a batch), and the nonce below is keyed
+    ///   on `(chain_id, tx_hash)` alone — passing the raw transaction hash for
+    ///   every event in the same transaction would collide on the first
+    ///   event's nonce and every later event in that transaction would fail
+    ///   with [`BridgeError::ReplayedNonce`] and never be credited. The
+    ///   reference relayer (`relayer/index.ts`) therefore does NOT pass the
+    ///   raw transaction hash; it derives a per-event value as:
+    ///   - EVM sources: `sha256(raw_tx_hash_bytes || log_index_be4)`, where
+    ///     `raw_tx_hash_bytes` are the 32 raw bytes of the log's own
+    ///     `transactionHash` and `log_index_be4` is the log's `logIndex` as a
+    ///     4-byte big-endian integer.
+    ///   - Solana sources: `sha256(raw_signature_bytes || line_index_be4)`,
+    ///     where `raw_signature_bytes` are the 64 raw bytes of the
+    ///     transaction's base58-decoded signature and `line_index_be4` is the
+    ///     0-based index of that `bridge_fund` log line within the
+    ///     transaction's logs, as a 4-byte big-endian integer.
+    ///   Third-party integrators must replicate one of these derivations (or
+    ///   an equivalent per-event-unique scheme) rather than passing a raw
+    ///   on-chain transaction hash.
     /// * `target` (`Address`) — The Soroban C-address to credit.
     /// * `asset` (`Address`) — Whitelisted token contract address.
     /// * `amount` (`i128`) — Gross amount (fee is deducted before crediting
@@ -5004,7 +5030,10 @@ impl OnboardingBridge {
     ///
     /// # Events
     ///
-    /// * `("CrossChainFunded", target)` — data: `(chain_id, tx_hash, amount, fee, asset)`
+    /// * `("CrossChainFunded", target)` — data: `(chain_id, tx_hash, amount, fee, asset)`.
+    ///   `tx_hash` here is the caller-supplied per-event identifier described
+    ///   in the `tx_hash` parameter doc above, not necessarily a real
+    ///   on-chain transaction hash an explorer would recognize.
     ///
     /// # Security Considerations
     ///
@@ -5146,7 +5175,10 @@ impl OnboardingBridge {
     /// # Arguments
     ///
     /// * `chain_id` (`u32`) — Numeric source-chain ID.
-    /// * `tx_hash` (`BytesN<32>`) — The 32-byte hash of the source-chain transaction.
+    /// * `tx_hash` (`BytesN<32>`) — The same per-event identifier that was (or
+    ///   would be) passed to `fund_c_address_crosschain` — see that
+    ///   function's `tx_hash` parameter doc; this is NOT necessarily the raw
+    ///   on-chain transaction hash.
     ///
     /// # Authorization
     ///
