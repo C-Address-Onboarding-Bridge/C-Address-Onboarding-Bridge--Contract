@@ -23,3 +23,13 @@ proptest = "1.5"
 
 [features]
 testutils = ["soroban-sdk/testutils"]
+
+# Without this, cargo supplies the default libtest harness for this
+# integration test target, which never calls the file's own `main()` --
+# the only thing that prints the `===BENCHMARK_JSON_BEGIN===`/`_END===`
+# markers `benchmark.yml` parses. `harness = false` makes `main()` the
+# real entry point `cargo test --test gas_benchmark` runs.
+[[test]]
+name = "gas_benchmark"
+path = "tests/gas_benchmark.rs"
+harness = false

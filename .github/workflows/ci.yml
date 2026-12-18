@@ -139,8 +139,20 @@ jobs:
       # which is pulled in as a #[cfg(test)] module), so it can pass while the
       # test target is completely broken. `cargo test` is the only thing that
       # actually compiles and runs the suite.
+      #
+      # The lib unit tests and the `gas_benchmark` integration test are run
+      # as separate invocations (not one combined `cargo test`) so the lib
+      # suite's own "test result:" line lands alone in
+      # contract_test_output.txt. gas_benchmark currently has exactly one
+      # #[test], and it's #[ignore]d, so a combined run's LAST "test result:"
+      # line was always gas_benchmark's "0 passed; 0 failed; 1 ignored" --
+      # never the real lib suite's count -- which silently defeated the
+      # shrinking-suite guard below.
       - name: Run contract tests
-        run: set -o pipefail; cargo test -p onboarding-bridge --features testutils 2>&1 | tee contract_test_output.txt
+        run: set -o pipefail; cargo test -p onboarding-bridge --features testutils --lib 2>&1 | tee contract_test_output.txt
+
+      - name: Run gas benchmark integration test
+        run: set -o pipefail; cargo test -p onboarding-bridge --features testutils --test gas_benchmark 2>&1 | tee gas_benchmark_test_output.txt
 
       # Surfaces the pass/fail count in the job summary so a suite that
       # silently shrinks (fewer tests collected, not just fewer passing) is
