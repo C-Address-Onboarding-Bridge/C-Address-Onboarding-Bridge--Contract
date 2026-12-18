@@ -21,6 +21,7 @@ import {
   TransactionBuilder,
   BASE_FEE,
 } from '@stellar/stellar-sdk';
+import { Buffer } from 'buffer';
 import { ICacheProvider, InMemoryCache } from './cache';
 import { toScVals, buildSimulationTx as buildSharedSimTx } from './encoding';
 
@@ -152,7 +153,7 @@ class ContractClient {
     this.ttls = ttls;
     this.contract = new Contract(config.contractId);
     this.provider = withRpcRetry(
-      new rpc.Server(config.rpcUrl),
+      new rpc.Server(config.rpcUrl, { ...config.rpcOptions, allowHttp: config.allowHttp ?? config.rpcOptions?.allowHttp }),
       config.retry,
     );
     this.networkPassphrase = config.networkPassphrase;
