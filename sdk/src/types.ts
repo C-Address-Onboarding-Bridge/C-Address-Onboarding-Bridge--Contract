@@ -10,7 +10,7 @@
 
 import type { RpcRetryOptions } from './retry';
 import type { ObservabilityHooks } from './observability';
-import type { Keypair } from '@stellar/stellar-sdk';
+import type { Keypair, rpc } from '@stellar/stellar-sdk';
 
 // ---------------------------------------------------------------------------
 // SDK configuration
@@ -128,6 +128,34 @@ export interface BridgeConfig {
    * configured with a different reserve.
    */
   baseReserveStroops?: number | string;
+
+  /**
+   * Allow plain HTTP RPC connections.
+   *
+   * `@stellar/stellar-sdk` refuses `http://` URLs by default. Set this to
+   * `true` for local development or Docker Compose environments that expose
+   * the RPC over plain HTTP (e.g. `http://localhost:8000/soroban/rpc`).
+   *
+   * **Never set this in production** — always use HTTPS for public endpoints.
+   *
+   * @example
+   * ```ts
+   * const sdk = new OnboardingBridgeSDK({
+   *   rpcUrl: 'http://localhost:8000/soroban/rpc',
+   *   allowHttp: true,
+   *   // ...
+   * });
+   * ```
+   */
+  allowHttp?: boolean;
+
+  /**
+   * Additional options forwarded verbatim to the underlying `rpc.Server`
+   * constructor. Use this for advanced RPC configuration (custom fetch,
+   * headers, etc.). `allowHttp` takes precedence over `rpcOptions.allowHttp`
+   * when both are set.
+   */
+  rpcOptions?: rpc.Server.Options;
 }
 
 // ---------------------------------------------------------------------------

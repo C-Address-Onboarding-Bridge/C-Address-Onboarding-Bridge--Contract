@@ -90,8 +90,9 @@ import {
   scValToNative,
   TransactionBuilder,
   BASE_FEE,
+  hash as sha256Hash,
 } from '@stellar/stellar-sdk';
-import { createHash } from 'crypto';
+import { Buffer } from 'buffer';
 
 export interface CommitmentHashOptions {
   contractId: string;
@@ -113,8 +114,8 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
   amountBytes.writeBigUInt64BE(amount & ((1n << 64n) - 1n), 8);
   const nonceBytes = Buffer.alloc(8);
   nonceBytes.writeBigUInt64BE(nonce);
-  const networkId = createHash('sha256').update(options.networkPassphrase).digest();
-  return createHash('sha256').update(Buffer.concat([
+  const networkId = sha256Hash(Buffer.from(options.networkPassphrase));
+  return Buffer.from(sha256Hash(Buffer.concat([
     Buffer.from('onboarding_bridge_commitment_v1'),
     Buffer.from(options.contractId),
     networkId,
@@ -123,14 +124,14 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
     Buffer.from(options.asset),
     amountBytes,
     nonceBytes,
-  ])).digest('hex');
+  ]))).toString('hex');
 }
 
 const MAX_I128 = (1n << 127n) - 1n;
 const MAX_U64 = (1n << 64n) - 1n;
 
-function sha256(data: Buffer | string): Buffer {
-  return createHash('sha256').update(data).digest();
+function sha256(data: Buffer | Uint8Array | string): Buffer {
+  return Buffer.from(sha256Hash(data instanceof Buffer ? data : typeof data === 'string' ? Buffer.from(data) : Buffer.from(data)));
 }
 
 /**
@@ -286,7 +287,7 @@ export class OnboardingBridgeSDK {
     // failures (network/timeout/rate-limit) with exponential backoff + jitter.
     // Reads use an aggressive policy; writes use a conservative one (see retry.ts).
     this.provider = withRpcRetry(
-      new rpc.Server(config.rpcUrl),
+      new rpc.Server(config.rpcUrl, { ...config.rpcOptions, allowHttp: config.allowHttp ?? config.rpcOptions?.allowHttp }),
       config.retry,
     );
     this.networkPassphrase = config.networkPassphrase;
