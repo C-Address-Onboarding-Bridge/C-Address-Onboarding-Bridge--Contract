@@ -547,13 +547,23 @@ import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 const server = new rpc.Server(process.env.RPC_URL!);
 
 async function pollEvents(contractId: string, cursor = 'now') {
+  // Soroban RPC requires startLedger when no cursor is given — it does not
+  // default to "current ledger" when both are omitted. On the first poll
+  // (cursor still 'now'), resolve the current ledger via getLatestLedger().
+  const startLedger =
+    cursor === 'now' ? (await server.getLatestLedger()).sequence : undefined;
+
   const { events } = await server.getEvents({
-    startLedger: cursor === 'now' ? undefined : Number(cursor),
+    startLedger,
+    cursor: cursor === 'now' ? undefined : cursor,
     filters: [
       {
         type: 'contract',
         contractIds: [contractId],
-        topics: [['*']],
+        // No topic filter: a single-segment wildcard (`[['*']]`) only
+        // matches events with exactly one topic and silently drops every
+        // multi-topic bridge event (e.g. CAddressFunded has 4 topics).
+        // Filtering by contractIds alone is sufficient here.
       },
     ],
     limit: 100,
