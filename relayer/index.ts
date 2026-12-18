@@ -156,13 +156,47 @@ export interface RelayerServiceConfig {
   /**
    * How often to retry dead-lettered events, in ms. Set to 0 to disable the
    * automatic retry timer (the DLQ can still be drained manually via
-   * `retryDeadLetters()`). Defaults to 60_000 (1 minute).
+   * `retryDeadLetters()`). Defaults to `DEFAULT_DLQ_RETRY_INTERVAL_MS`.
    */
   dlqRetryIntervalMs?: number;
-  /** Path for persistent dead-lettered events. Defaults to a JSON file in cwd. */
+  /**
+   * After how many failed attempts a dead-lettered entry is marked terminal
+   * with a "retry budget exhausted" reason. Defaults to
+   * `DEFAULT_DLQ_MAX_ATTEMPTS`, which yields roughly 24 hours of retries once
+   * the back-off reaches its 1-hour cap, so an ordinary signer or Soroban RPC
+   * outage no longer strands deposits permanently.
+   */
+  dlqMaxAttempts?: number;
+  /**
+   * Ceiling for the exponential dead-letter retry back-off, in ms. Defaults to
+   * `DEFAULT_DLQ_MAX_BACKOFF_MS` (1 hour).
+   */
+  dlqMaxBackoffMs?: number;
+  /** Path for persistent dead-lettered events. Defaults to `.relayer-dlq.json`. */
   deadLetterQueuePath?: string;
-  /** Path for persistent submitted-event nonces. Defaults to a JSON file in cwd. */
+  /** Path for persistent submitted-event nonces. Defaults to `.relayer-nonces.json`. */
   nonceStorePath?: string;
+}
+
+/** Default DLQ retry sweep interval (1 minute). */
+export const DEFAULT_DLQ_RETRY_INTERVAL_MS = 60_000;
+/** Default DLQ back-off ceiling (1 hour). */
+export const DEFAULT_DLQ_MAX_BACKOFF_MS = 3_600_000;
+/**
+ * Default DLQ attempt budget. Back-off doubles per attempt and is capped at
+ * `DEFAULT_DLQ_MAX_BACKOFF_MS` from the 7th attempt on, so 30 attempts cover
+ * roughly 24 hours of retries before an entry is marked terminal.
+ */
+export const DEFAULT_DLQ_MAX_ATTEMPTS = 30;
+/** Default file name for the persisted processed-nonce store. */
+export const DEFAULT_NONCE_STORE_FILE = '.relayer-nonces.json';
+/** Default file name for the persisted dead-letter queue. */
+export const DEFAULT_DEAD_LETTER_STORE_FILE = '.relayer-dlq.json';
+
+/** Configurable retry policy for the dead-letter queue. */
+export interface DlqRetryPolicy {
+  maxAttempts: number;
+  maxBackoffMs: number;
 }
 
 function readJsonFile<T>(filePath: string): T | null {
@@ -209,8 +243,15 @@ export interface DeadLetterEntry {
   reason: string;
   attempts: number;
   nextRetryAt: string;
+  /** Set when the entry must never be retried automatically again. */
   terminal?: boolean;
+  /** Why a terminal entry was retired ('invalid event' / 'retry budget exhausted'). */
+  terminalReason?: string;
 }
+
+/** Reason recorded on entries that exhausted their retry budget. */
+export const DLQ_EXHAUSTED_REASON = 'retry budget exhausted';
+
 
 /**
  * Stores under-threshold events and failed submissions. Service instances
@@ -219,9 +260,14 @@ export interface DeadLetterEntry {
 export class DeadLetterQueue {
   private entries: DeadLetterEntry[] = [];
   private readonly filePath: string | null;
+  private readonly retryPolicy: DlqRetryPolicy;
 
-  constructor(filePath?: string) {
+  constructor(filePath?: string, retryPolicy?: Partial<DlqRetryPolicy>) {
     this.filePath = filePath ?? null;
+    this.retryPolicy = {
+      maxAttempts: retryPolicy?.maxAttempts ?? DEFAULT_DLQ_MAX_ATTEMPTS,
+      maxBackoffMs: retryPolicy?.maxBackoffMs ?? DEFAULT_DLQ_MAX_BACKOFF_MS,
+    };
     if (this.filePath) {
       const loaded = readJsonFile<DeadLetterEntry[]>(this.filePath);
       if (Array.isArray(loaded)) this.entries = loaded;
@@ -239,16 +285,23 @@ export class DeadLetterQueue {
       (entry) => entry.event.chainId === event.chainId && entry.event.txHash === event.txHash,
     );
     const attempts = (previous?.attempts ?? 0) + 1;
+    // An entry that keeps failing eventually runs out of its attempt budget.
+    // Marking it terminal (with a machine-readable reason) rather than letting
+    // it linger keeps /health honest and tells operators which entries need a
+    // manual requeue instead of silent waiting.
+    const exhausted = !terminal && attempts > this.retryPolicy.maxAttempts;
+    const backoffMs = Math.min(60_000 * 2 ** (attempts - 1), this.retryPolicy.maxBackoffMs);
     this.remove(event.chainId, event.txHash);
     this.entries.push({
       event,
       enqueuedAt: new Date().toISOString(),
       availableSigners: available,
       requiredSigners: required,
-      reason,
+      reason: exhausted ? `${DLQ_EXHAUSTED_REASON} (${this.retryPolicy.maxAttempts} attempts): ${reason}` : reason,
       attempts,
-      nextRetryAt: new Date(Date.now() + Math.min(60_000 * 2 ** (attempts - 1), 3_600_000)).toISOString(),
-      terminal,
+      nextRetryAt: new Date(Date.now() + backoffMs).toISOString(),
+      terminal: terminal || exhausted,
+      terminalReason: exhausted ? DLQ_EXHAUSTED_REASON : terminal ? reason : undefined,
     });
     this.persist();
     console.warn(
@@ -260,6 +313,41 @@ export class DeadLetterQueue {
   /** Return all queued entries (for inspection / retry). */
   all(): DeadLetterEntry[] {
     return [...this.entries];
+  }
+
+  /**
+   * Reset a (typically terminal) entry so it is immediately due for retry:
+   * attempts go back to zero and the terminal flag/reason are cleared.
+   * Returns false when no entry matches the `(chainId, txHash)` pair.
+   */
+  requeue(chainId: number, txHash: string): boolean {
+    const entry = this.entries.find(
+      (e) => e.event.chainId === chainId && e.event.txHash === txHash,
+    );
+    if (!entry) return false;
+    entry.attempts = 0;
+    entry.terminal = false;
+    entry.terminalReason = undefined;
+    entry.reason = `requeued by admin: ${entry.reason}`;
+    entry.nextRetryAt = new Date().toISOString();
+    this.persist();
+    return true;
+  }
+
+  /** Pending entries are everything that is still retryable. */
+  counts(): { pending: number; terminal: number; exhausted: number } {
+    let pending = 0;
+    let terminal = 0;
+    let exhausted = 0;
+    for (const entry of this.entries) {
+      if (entry.terminal) {
+        terminal += 1;
+        if (entry.terminalReason === DLQ_EXHAUSTED_REASON) exhausted += 1;
+      } else {
+        pending += 1;
+      }
+    }
+    return { pending, terminal, exhausted };
   }
 
   /** Remove a specific entry by tx-hash + chainId after a successful retry. */
@@ -277,13 +365,19 @@ export class DeadLetterQueue {
 
 /** Snapshot of relayer liveness reported by GET /health. */
 export interface HealthStatus {
-  status: 'ok';
+  status: 'ok' | 'degraded';
   uptime_seconds: number;
   threshold: number;
   node_count: number;
   /** Last successfully submitted event per chain (chainId → ISO timestamp). */
   last_event_per_chain: Record<string, string>;
   dead_letter_queue_size: number;
+  /** Entries still retryable. */
+  dead_letter_pending_count: number;
+  /** Entries that will never be retried automatically (invalid or requeued-only). */
+  dead_letter_terminal_count: number;
+  /** Terminal entries that exhausted their retry budget. */
+  dead_letter_exhausted_count: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -424,8 +518,11 @@ export class RelayerService {
 
   constructor(config: RelayerServiceConfig) {
     this.config = config;
-    this.nonces = new NonceStore(config.nonceStorePath ?? '.relayer-nonces.json');
-    this.dlq = new DeadLetterQueue(config.deadLetterQueuePath ?? '.relayer-dead-letters.json');
+    this.nonces = new NonceStore(config.nonceStorePath ?? DEFAULT_NONCE_STORE_FILE);
+    this.dlq = new DeadLetterQueue(config.deadLetterQueuePath ?? DEFAULT_DEAD_LETTER_STORE_FILE, {
+      maxAttempts: config.dlqMaxAttempts ?? DEFAULT_DLQ_MAX_ATTEMPTS,
+      maxBackoffMs: config.dlqMaxBackoffMs ?? DEFAULT_DLQ_MAX_BACKOFF_MS,
+    });
     this.sdk = new OnboardingBridgeSDK({
       contractId: config.contractId,
       rpcUrl: config.rpcUrl,
@@ -456,7 +553,7 @@ export class RelayerService {
       }));
     }
 
-    const retryIntervalMs = this.config.dlqRetryIntervalMs ?? 60_000;
+    const retryIntervalMs = this.config.dlqRetryIntervalMs ?? DEFAULT_DLQ_RETRY_INTERVAL_MS;
     if (retryIntervalMs > 0) {
       this.dlqRetryTimer = setInterval(() => {
         this.retryDeadLetters().catch((err) =>
@@ -483,14 +580,22 @@ export class RelayerService {
    * Re-attempt delivery for every event currently in the dead-letter queue.
    * `handleEvent` re-enqueues (replacing the stale entry) on repeat failure
    * and removes the entry on success, so this simply drains what it can.
+   *
+   * The attempt budget is `dlqMaxAttempts` (default 30), not a hard-coded 5:
+   * with the 1-hour back-off cap that keeps retrying for about a day, which
+   * covers realistic signer or Soroban RPC outages instead of giving up after
+   * ~15 minutes. Entries past the budget are marked terminal by the queue.
    */
   async retryDeadLetters(): Promise<void> {
     if (this.retrySweepRunning) return;
     this.retrySweepRunning = true;
     try {
       const now = Date.now();
+      const maxAttempts = this.config.dlqMaxAttempts ?? DEFAULT_DLQ_MAX_ATTEMPTS;
       const pending = this.dlq.all().filter((entry) =>
-        !entry.terminal && (entry.attempts ?? 0) < 5 && Date.parse(entry.nextRetryAt ?? entry.enqueuedAt) <= now,
+        !entry.terminal &&
+        (entry.attempts ?? 0) < maxAttempts &&
+        Date.parse(entry.nextRetryAt ?? entry.enqueuedAt) <= now,
       );
       if (pending.length === 0) return;
       console.log(`[relayer] retrying ${pending.length} dead-lettered event(s)`);
@@ -500,18 +605,35 @@ export class RelayerService {
     }
   }
 
+  /**
+   * Reset one dead-lettered entry so it is immediately due for retry, then run
+   * a retry sweep. Admin-only surface for the health server's requeue
+   * endpoint; returns false when no entry matches the `(chainId, txHash)` pair.
+   */
+  async requeueDeadLetter(chainId: number, txHash: string): Promise<boolean> {
+    if (!this.dlq.requeue(chainId, txHash)) return false;
+    await this.retryDeadLetters();
+    return true;
+  }
+
   healthStatus(): HealthStatus {
     const last_event_per_chain: Record<string, string> = {};
     for (const [chainId, ts] of this.lastEventPerChain) {
       last_event_per_chain[String(chainId)] = ts;
     }
+    const { pending, terminal, exhausted } = this.dlq.counts();
     return {
-      status: 'ok',
+      // Any entry that can no longer be retried automatically means funds are
+      // parked pending operator action — report it instead of a blind 'ok'.
+      status: terminal > 0 || exhausted > 0 ? 'degraded' : 'ok',
       uptime_seconds: Math.floor((Date.now() - this.startedAt) / 1000),
       threshold: this.config.threshold,
       node_count: this.config.nodes.length,
       last_event_per_chain,
       dead_letter_queue_size: this.dlq.size(),
+      dead_letter_pending_count: pending,
+      dead_letter_terminal_count: terminal,
+      dead_letter_exhausted_count: exhausted,
     };
   }
 
@@ -524,6 +646,17 @@ export class RelayerService {
     try {
       validateBridgeEvent(event);
     } catch (error: any) {
+      // An event that cannot even be validated can never be delivered, but it
+      // still represents a real deposit someone has to reconcile or refund.
+      // Record it as a terminal dead-letter entry instead of dropping it with
+      // only a log line while the listener cursor advances past it.
+      this.dlq.enqueue(
+        event,
+        0,
+        this.config.threshold,
+        `invalid event: ${error.message}`,
+        true,
+      );
       console.error(`[relayer] terminal invalid event: ${error.message}`);
       return;
     }
@@ -1324,13 +1457,69 @@ export class SolanaChainListener implements ChainListener {
 
 /**
  * Start a minimal HTTP server on `port` that exposes:
- *   GET /health  — liveness + basic status (200 JSON)
- *   GET /health/dead-letters  — dump of the dead-letter queue (200 JSON)
+ *   GET  /health  — liveness + status (200 JSON; `status: "degraded"` when
+ *                  dead-lettered entries can no longer be retried)
+ *   GET  /health/dead-letters  — dump of the dead-letter queue (200 JSON)
+ *   POST /health/dead-letters/requeue — reset one entry to due and retry it.
+ *                  Requires `Authorization: Bearer <adminAuthToken>`, where
+ *                  the token comes from `ADMIN_AUTH_TOKEN`; the endpoint
+ *                  refuses to serve while no token is configured.
  *
  * Returns the server instance so callers can call `.close()` on shutdown.
  */
-export function startHealthServer(service: RelayerService, port: number): http.Server {
+export function startHealthServer(
+  service: RelayerService,
+  port: number,
+  adminAuthToken: string | undefined = process.env.ADMIN_AUTH_TOKEN,
+): http.Server {
   const server = http.createServer((req, res) => {
+    if (req.url === '/health/dead-letters/requeue' && req.method === 'POST') {
+      if (!adminAuthToken) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'ADMIN_AUTH_TOKEN is not set; admin endpoints are disabled' }));
+        return;
+      }
+      if (req.headers.authorization !== `Bearer ${adminAuthToken}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'unauthorized' }));
+        return;
+      }
+
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+        if (body.length > 10_000) req.destroy();
+      });
+      req.on('end', () => {
+        let parsed: { chainId?: unknown; txHash?: unknown };
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'request body must be JSON' }));
+          return;
+        }
+        const chainId = Number(parsed.chainId);
+        const txHash = typeof parsed.txHash === 'string' ? parsed.txHash : '';
+        if (!Number.isSafeInteger(chainId) || txHash === '') {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'chainId and txHash are required' }));
+          return;
+        }
+        service
+          .requeueDeadLetter(chainId, txHash)
+          .then((requeued) => {
+            res.writeHead(requeued ? 200 : 404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ requeued }));
+          })
+          .catch((err: any) => {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: err.message ?? 'requeue failed' }));
+          });
+      });
+      return;
+    }
+
     if (req.method !== 'GET') {
       res.writeHead(405);
       res.end('Method Not Allowed');
@@ -1565,7 +1754,7 @@ export async function test_below_threshold_event_is_enqueued_to_dlq(): Promise<v
   await (service as any).handleEvent(event);
 
   assertEqual(service.dlq.size(), 1, 'under-threshold event should be enqueued to the DLQ');
-  assertEqual(service.dlq.all()[0].reason, 'insufficient valid signers', 'DLQ entry should record the reason');
+  assertEqual(service.dlq.all()[0].reason, 'insufficient signers after dedup', 'DLQ entry should record the reason');
 }
 
 export async function test_failed_submission_is_enqueued_to_dlq(): Promise<void> {
@@ -1596,6 +1785,150 @@ export async function test_successful_retry_removes_dlq_entry(): Promise<void> {
 
   await service.retryDeadLetters();
   assertEqual(service.dlq.size(), 0, 'a successful retry should remove the DLQ entry');
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1178: regression tests — dead-lettered entries keep retrying within a
+// configurable budget, invalid events are recorded, and terminal entries can
+// be requeued and are visible in /health.
+// ---------------------------------------------------------------------------
+
+export async function test_dead_letter_entry_keeps_retrying_past_five_attempts(): Promise<void> {
+  let calls = 0;
+  const service = makeTestService({
+    fundCrosschain: async () => {
+      calls += 1;
+      return { status: 'failed', hash: '', error: 'signer outage' };
+    },
+  });
+  const event = makeTestEvent();
+
+  await (service as any).handleEvent(event);
+  assertEqual(calls, 1, 'initial submission attempt');
+
+  // Drive six retry sweeps. Each re-enqueue schedules the next attempt in the
+  // future, so force the entry due before every sweep the way the retry timer
+  // eventually would — a five-attempt ceiling would stop calling the SDK here.
+  for (let sweep = 0; sweep < 6; sweep += 1) {
+    assertEqual(service.dlq.size(), 1, 'failed entry stays queued between sweeps');
+    const entry = service.dlq.all()[0];
+    entry.nextRetryAt = new Date(Date.now() - 1).toISOString();
+    await service.retryDeadLetters();
+  }
+
+  assertEqual(calls, 7, 'the entry must keep being retried past five attempts');
+  const entry = service.dlq.all()[0];
+  assert(entry.terminal !== true, 'an entry within the default budget must not be terminal');
+  assertEqual(entry.attempts, 7, 'attempt count keeps increasing past five');
+}
+
+export function test_dlq_retry_budget_and_backoff_are_configurable(): void {
+  const queue = new DeadLetterQueue(undefined, { maxAttempts: 1, maxBackoffMs: 500 });
+  const event = makeTestEvent();
+
+  queue.enqueue(event, 0, 1, 'signer outage');
+  const first = queue.all()[0];
+  assert(first.terminal !== true, 'the first attempt stays retryable');
+  assert(
+    Date.parse(first.nextRetryAt) <= Date.now() + 600,
+    'nextRetryAt must respect the configured back-off ceiling',
+  );
+
+  queue.enqueue(event, 0, 1, 'signer outage');
+  const second = queue.all()[0];
+  assert(second.terminal === true, 'a budget of one marks the second failure terminal');
+  assertEqual(second.attempts, 2, 'attempts keep counting up to and past the budget');
+}
+
+export function test_exhausted_dead_letter_entry_is_marked_terminal(): void {
+  const queue = new DeadLetterQueue(undefined, { maxAttempts: 2, maxBackoffMs: 1_000 });
+  const event = makeTestEvent();
+
+  queue.enqueue(event, 0, 1, 'signer outage');
+  queue.enqueue(event, 0, 1, 'signer outage');
+  queue.enqueue(event, 0, 1, 'signer outage');
+
+  const entry = queue.all()[0];
+  assertEqual(entry.attempts, 3, 'attempts keep counting');
+  assert(entry.terminal === true, 'an entry past its budget must be marked terminal');
+  assertEqual(entry.terminalReason, 'retry budget exhausted', 'terminal reason must be recorded');
+  assert(entry.reason.includes('retry budget exhausted'), 'reason must explain the exhaustion');
+  const counts = queue.counts();
+  assertEqual(counts.exhausted, 1, 'exhausted count');
+  assertEqual(counts.terminal, 1, 'terminal count');
+  assertEqual(counts.pending, 0, 'no pending entries remain');
+}
+
+export async function test_invalid_event_is_dead_lettered_as_terminal(): Promise<void> {
+  let calls = 0;
+  const service = makeTestService({
+    fundCrosschain: async () => {
+      calls += 1;
+      return { status: 'pending', hash: 'hash' };
+    },
+  });
+  const event = makeTestEvent({ target: 'not-a-strkey' });
+
+  await (service as any).handleEvent(event);
+
+  assertEqual(calls, 0, 'an invalid event must never reach the SDK');
+  assertEqual(service.dlq.size(), 1, 'an invalid event must be recorded in the DLQ');
+  const entry = service.dlq.all()[0];
+  assert(entry.terminal === true, 'invalid-event entries must be terminal');
+  assert(entry.reason.includes('invalid event'), 'the reason must carry the validation error');
+  const health = service.healthStatus();
+  assertEqual(health.status, 'degraded', 'terminal dead letters must degrade /health');
+  assertEqual(health.dead_letter_terminal_count, 1, 'terminal count must be exposed in /health');
+  assertEqual(health.dead_letter_exhausted_count, 0, 'invalid events are not budget exhaustion');
+}
+
+export function test_health_status_ok_without_terminal_dead_letters(): void {
+  const service = makeTestService();
+  const health = service.healthStatus();
+  assertEqual(health.status, 'ok', 'an empty DLQ keeps the relayer healthy');
+  assertEqual(health.dead_letter_terminal_count, 0, 'terminal count starts at zero');
+  assertEqual(health.dead_letter_exhausted_count, 0, 'exhausted count starts at zero');
+  assertEqual(health.dead_letter_pending_count, 0, 'pending count starts at zero');
+}
+
+export async function test_requeue_resets_dead_letter_entry_to_due(): Promise<void> {
+  let attempt = 0;
+  const service = makeTestService({
+    fundCrosschain: async () => {
+      attempt += 1;
+      return attempt === 1
+        ? { status: 'failed', hash: '', error: 'boom' }
+        : { status: 'pending', hash: 'hash' };
+    },
+  });
+  const event = makeTestEvent();
+
+  await (service as any).handleEvent(event);
+  assertEqual(service.dlq.all()[0].attempts, 1, 'a failed submission records one attempt');
+
+  const requeued = await service.requeueDeadLetter(event.chainId, event.txHash);
+  assert(requeued, 'requeueDeadLetter must succeed for a known entry');
+  assertEqual(service.dlq.size(), 0, 'a requeued entry is retried immediately and removed on success');
+  const unknown = await service.requeueDeadLetter(event.chainId, event.txHash);
+  assert(unknown === false, 'requeuing an unknown entry must report false');
+}
+
+export function test_requeue_resets_terminal_entry_counters(): void {
+  const queue = new DeadLetterQueue(undefined, { maxAttempts: 1, maxBackoffMs: 1_000 });
+  const event = makeTestEvent();
+
+  queue.enqueue(event, 0, 1, 'boom');
+  queue.enqueue(event, 0, 1, 'boom');
+  assert(queue.all()[0].terminal === true, 'entry should have exhausted its budget');
+
+  assert(queue.requeue(event.chainId, event.txHash), 'requeue must accept a terminal entry');
+  const entry = queue.all()[0];
+  assertEqual(entry.attempts, 0, 'requeue resets the attempt counter');
+  assert(entry.terminal !== true, 'requeue clears the terminal flag');
+  assert(entry.terminalReason === undefined, 'requeue clears the terminal reason');
+  assert(Date.parse(entry.nextRetryAt) <= Date.now(), 'a requeued entry must be due immediately');
+  assertEqual(queue.counts().pending, 1, 'a requeued entry counts as pending again');
+  assertEqual(queue.counts().terminal, 0, 'no terminal entries remain after a requeue');
 }
 
 // ---------------------------------------------------------------------------
@@ -2297,8 +2630,18 @@ export interface ValidatedEnv {
   threshold: number;
   relayerPrivateKeys: string[];
   relayerSignerUrls: string[];
+  /** One 64-hex Ed25519 public key per RELAYER_SIGNER_URLS entry, in order. */
+  relayerSignerPubkeys: string[];
   healthPort: number;
   stateDir: string;
+  /** Resolved processed-nonce store path (NONCE_STORE_PATH or state dir). */
+  nonceStorePath: string;
+  /** Resolved dead-letter store path (DEAD_LETTER_STORE_PATH or state dir). */
+  deadLetterQueuePath: string;
+  /** Dead-letter attempt budget (DLQ_MAX_ATTEMPTS). */
+  dlqMaxAttempts: number;
+  /** Dead-letter back-off ceiling in ms (DLQ_MAX_BACKOFF_MS). */
+  dlqMaxBackoffMs: number;
   eth?: ValidatedEthEnv;
   solana?: ValidatedSolanaEnv;
 }
@@ -2383,6 +2726,10 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv 
     .split(',')
     .map((url) => url.trim())
     .filter(Boolean);
+  const relayerSignerPubkeys = (env['RELAYER_SIGNER_PUBKEYS'] ?? '')
+    .split(',')
+    .map((pubkey) => pubkey.trim())
+    .filter(Boolean);
 
   if (relayerPrivateKeys.length === 0 && relayerSignerUrls.length === 0) {
     throw new Error(
@@ -2390,7 +2737,65 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv 
     );
   }
 
-  const stateDir = env['RELAYER_STATE_DIR']?.trim() || '.';
+  // Signer configuration must be complete and well-formed before the process
+  // starts serving events: an empty or short RELAYER_SIGNER_PUBKEYS list used
+  // to surface only when the first event arrived, dead-lettering every event
+  // from a process that should never have booted.
+  if (relayerSignerUrls.length > 0) {
+    if (relayerSignerPubkeys.length !== relayerSignerUrls.length) {
+      throw new Error(
+        `RELAYER_SIGNER_PUBKEYS must contain exactly one 64-hex public key per RELAYER_SIGNER_URLS entry ` +
+        `(${relayerSignerUrls.length} expected, got ${relayerSignerPubkeys.length})`,
+      );
+    }
+    for (const pubkey of relayerSignerPubkeys) {
+      if (!/^[0-9a-f]{64}$/i.test(pubkey)) {
+        throw new Error(
+          `RELAYER_SIGNER_PUBKEYS entries must be 64-character hex Ed25519 public keys, got: "${pubkey}"`,
+        );
+      }
+    }
+  }
+
+  // Malformed in-process seeds used to throw from Keypair.fromRawEd25519Seed
+  // per event; validate them once at startup instead.
+  for (const privateKey of relayerPrivateKeys) {
+    if (!/^[0-9a-f]{64}$/i.test(privateKey)) {
+      throw new Error(
+        `RELAYER_PRIVATE_KEYS entries must be 64-character hex Ed25519 seeds, got: "${privateKey.slice(0, 6)}…"`,
+      );
+    }
+  }
+
+  // The threshold cannot be met by the configured signer nodes: rejecting it
+  // here keeps a misconfigured deployment from dead-lettering every event.
+  const signerNodeCount = relayerSignerUrls.length > 0
+    ? relayerSignerUrls.length
+    : relayerPrivateKeys.length;
+  if (threshold > signerNodeCount) {
+    throw new Error(
+      `THRESHOLD (${threshold}) must not exceed the configured signer node count (${signerNodeCount})`,
+    );
+  }
+
+  // State files default to inside RELAYER_STATE_DIR so an operator that mounts
+  // a volume there keeps the nonce set and the dead-letter queue across a
+  // container rebuild, exactly like the listener cursors.
+  const stateDir = env['RELAYER_STATE_DIR']?.trim() || '.relayer-state';
+  const nonceStorePath = env['NONCE_STORE_PATH']?.trim() ||
+    path.join(stateDir, DEFAULT_NONCE_STORE_FILE);
+  const deadLetterQueuePath = env['DEAD_LETTER_STORE_PATH']?.trim() ||
+    path.join(stateDir, DEFAULT_DEAD_LETTER_STORE_FILE);
+  const dlqMaxAttempts = parseNonNegativeInteger(
+    env['DLQ_MAX_ATTEMPTS'],
+    'DLQ_MAX_ATTEMPTS',
+    DEFAULT_DLQ_MAX_ATTEMPTS,
+  );
+  const dlqMaxBackoffMs = parseNonNegativeInteger(
+    env['DLQ_MAX_BACKOFF_MS'],
+    'DLQ_MAX_BACKOFF_MS',
+    DEFAULT_DLQ_MAX_BACKOFF_MS,
+  );
   const healthPort = parseNonNegativeInteger(
     env['HEALTH_PORT'],
     'HEALTH_PORT',
@@ -2448,8 +2853,13 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv 
     threshold,
     relayerPrivateKeys,
     relayerSignerUrls,
+    relayerSignerPubkeys,
     healthPort,
     stateDir,
+    nonceStorePath,
+    deadLetterQueuePath,
+    dlqMaxAttempts,
+    dlqMaxBackoffMs,
     eth,
     solana,
   };
@@ -2618,18 +3028,148 @@ export function test_solana_env_includes_http_backfill_configuration(): void {
 }
 
 export function test_valid_env_accepts_signer_urls_only(): void {
+  const pubkeyA = '0a'.repeat(32);
+  const pubkeyB = '0b'.repeat(32);
   const env: NodeJS.ProcessEnv = {
     CONTRACT_ID: 'C_TEST',
     STELLAR_RPC_URL: 'http://localhost',
     NETWORK_PASSPHRASE: 'test network',
     RELAYER_SECRET_KEY: 'my-secret',
     RELAYER_SIGNER_URLS: 'http://signer-a.internal:4000, http://signer-b.internal:4000',
+    RELAYER_SIGNER_PUBKEYS: `${pubkeyA},${pubkeyB}`,
   };
   const result = validateEnv(env);
   assertEqual(result.relayerSignerUrls.length, 2, 'relayer signer URL count');
   assertEqual(result.relayerSignerUrls[0], 'http://signer-a.internal:4000', 'first signer URL');
   assertEqual(result.relayerSignerUrls[1], 'http://signer-b.internal:4000', 'second signer URL');
+  assertEqual(result.relayerSignerPubkeys.length, 2, 'relayer signer pubkey count');
+  assertEqual(result.relayerSignerPubkeys[0], pubkeyA, 'first signer pubkey');
+  assertEqual(result.relayerSignerPubkeys[1], pubkeyB, 'second signer pubkey');
   assertEqual(result.relayerPrivateKeys.length, 0, 'no private keys required with signer URLs');
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1177: signer configuration must be validated at startup, and state
+// files must resolve inside RELAYER_STATE_DIR.
+// ---------------------------------------------------------------------------
+
+function baseValidSignerEnv(): NodeJS.ProcessEnv {
+  return {
+    CONTRACT_ID: 'C_TEST',
+    STELLAR_RPC_URL: 'http://localhost',
+    NETWORK_PASSPHRASE: 'test network',
+    RELAYER_SECRET_KEY: 'my-secret',
+    RELAYER_SIGNER_URLS: 'http://signer-a.internal:4000,http://signer-b.internal:4000',
+    RELAYER_SIGNER_PUBKEYS: `${'0a'.repeat(32)},${'0b'.repeat(32)}`,
+    THRESHOLD: '2',
+  };
+}
+
+function expectValidateEnvRejection(env: NodeJS.ProcessEnv, expectedFragment: string): void {
+  try {
+    validateEnv(env);
+    throw new Error(`Expected validateEnv to throw mentioning "${expectedFragment}" but it did not`);
+  } catch (e: any) {
+    assert(
+      e.message.includes(expectedFragment),
+      `expected "${expectedFragment}" in error, got: ${e.message}`,
+    );
+  }
+}
+
+export function test_missing_signer_pubkeys_throws(): void {
+  const env = baseValidSignerEnv();
+  delete env['RELAYER_SIGNER_PUBKEYS'];
+  expectValidateEnvRejection(env, 'RELAYER_SIGNER_PUBKEYS');
+}
+
+export function test_signer_pubkey_count_mismatch_throws(): void {
+  const env = baseValidSignerEnv();
+  env['RELAYER_SIGNER_PUBKEYS'] = '0a'.repeat(32); // one entry for two signer URLs
+  expectValidateEnvRejection(env, 'RELAYER_SIGNER_PUBKEYS');
+}
+
+export function test_invalid_signer_pubkey_hex_throws(): void {
+  const env = baseValidSignerEnv();
+  env['RELAYER_SIGNER_PUBKEYS'] = `not-hex,${'0b'.repeat(32)}`;
+  expectValidateEnvRejection(env, 'RELAYER_SIGNER_PUBKEYS');
+}
+
+export function test_malformed_private_key_seed_throws(): void {
+  const env: NodeJS.ProcessEnv = {
+    CONTRACT_ID: 'C_TEST',
+    STELLAR_RPC_URL: 'http://localhost',
+    NETWORK_PASSPHRASE: 'test network',
+    RELAYER_SECRET_KEY: 'my-secret',
+    RELAYER_PRIVATE_KEYS: 'zzzz-not-a-seed',
+  };
+  expectValidateEnvRejection(env, 'RELAYER_PRIVATE_KEYS');
+}
+
+export function test_threshold_above_signer_node_count_throws(): void {
+  const env = baseValidSignerEnv();
+  env['THRESHOLD'] = '3'; // two signer nodes configured
+  expectValidateEnvRejection(env, 'THRESHOLD');
+}
+
+export function test_state_files_default_into_state_dir(): void {
+  const stateDir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'relayer-state-dir-'));
+  const nonceOverride = tempStorePath('nonce-override');
+  const dlqOverride = tempStorePath('dlq-override');
+  try {
+    const defaulted = validateEnv({
+      ...baseValidSignerEnv(),
+      RELAYER_STATE_DIR: stateDir,
+    });
+    assertEqual(
+      defaulted.nonceStorePath,
+      path.join(stateDir, DEFAULT_NONCE_STORE_FILE),
+      'nonce store must default into RELAYER_STATE_DIR',
+    );
+    assertEqual(
+      defaulted.deadLetterQueuePath,
+      path.join(stateDir, DEFAULT_DEAD_LETTER_STORE_FILE),
+      'dead-letter store must default into RELAYER_STATE_DIR',
+    );
+
+    const overridden = validateEnv({
+      ...baseValidSignerEnv(),
+      RELAYER_STATE_DIR: stateDir,
+      NONCE_STORE_PATH: nonceOverride,
+      DEAD_LETTER_STORE_PATH: dlqOverride,
+    });
+    assertEqual(overridden.nonceStorePath, nonceOverride, 'NONCE_STORE_PATH must win over the state dir');
+    assertEqual(overridden.deadLetterQueuePath, dlqOverride, 'DEAD_LETTER_STORE_PATH must win over the state dir');
+
+    // The service itself must write both files under the state directory, not
+    // into the working directory.
+    const service = new RelayerService({
+      contractId: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
+      rpcUrl: 'http://localhost:8000',
+      networkPassphrase: 'Test SDF Network ; September 2015',
+      submitterSecretKey: Keypair.random().secret(),
+      threshold: 1,
+      nodes: [],
+      listeners: [],
+      nonceStorePath: defaulted.nonceStorePath,
+      deadLetterQueuePath: defaulted.deadLetterQueuePath,
+    });
+    const event = makeTestEvent();
+    (service as any).nonces.mark(event.chainId, event.txHash);
+    service.dlq.enqueue(event, 0, 1, 'state dir placement test');
+    assert(
+      fs.existsSync(path.join(stateDir, DEFAULT_NONCE_STORE_FILE)),
+      'nonce store file must be created inside RELAYER_STATE_DIR',
+    );
+    assert(
+      fs.existsSync(path.join(stateDir, DEFAULT_DEAD_LETTER_STORE_FILE)),
+      'dead-letter store file must be created inside RELAYER_STATE_DIR',
+    );
+  } finally {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    try { fs.unlinkSync(nonceOverride); } catch { /* not created */ }
+    try { fs.unlinkSync(dlqOverride); } catch { /* not created */ }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2986,6 +3526,14 @@ export async function runRelayerSelfTests(): Promise<void> {
   await test_below_threshold_event_is_enqueued_to_dlq();
   await test_failed_submission_is_enqueued_to_dlq();
   await test_successful_retry_removes_dlq_entry();
+  // Issue #1178: DLQ retry budget, invalid-event recording, requeue, health.
+  await test_dead_letter_entry_keeps_retrying_past_five_attempts();
+  test_dlq_retry_budget_and_backoff_are_configurable();
+  test_exhausted_dead_letter_entry_is_marked_terminal();
+  await test_invalid_event_is_dead_lettered_as_terminal();
+  test_health_status_ok_without_terminal_dead_letters();
+  await test_requeue_resets_dead_letter_entry_to_due();
+  test_requeue_resets_terminal_entry_counters();
   await test_signer_url_node_signs_via_remote_call_not_local_key();
   await test_mixed_signer_url_and_private_key_nodes_meet_threshold();
   test_service_persistent_state_survives_reconstruction();
@@ -3031,6 +3579,13 @@ export async function runRelayerSelfTests(): Promise<void> {
   test_valid_env_parses_correctly();
   test_solana_env_includes_http_backfill_configuration();
   test_valid_env_accepts_signer_urls_only();
+  // Issue #1177: signer settings and state-dir resolution validated at startup.
+  test_missing_signer_pubkeys_throws();
+  test_signer_pubkey_count_mismatch_throws();
+  test_invalid_signer_pubkey_hex_throws();
+  test_malformed_private_key_seed_throws();
+  test_threshold_above_signer_node_count_throws();
+  test_state_files_default_into_state_dir();
   // Issue #672: chain ids must come from env, not be hard-coded to 1/101.
   test_missing_chain_id_throws();
   test_non_numeric_chain_id_throws();
@@ -3071,9 +3626,13 @@ if (require.main === module) {
       nodes: env.relayerSignerUrls.length > 0
         ? env.relayerSignerUrls.map((signerUrl, index) => ({
           signerUrl,
-          expectedPubkey: (process.env.RELAYER_SIGNER_PUBKEYS ?? '').split(',')[index]?.trim() ?? '',
+          expectedPubkey: env.relayerSignerPubkeys[index] ?? '',
         }))
         : env.relayerPrivateKeys.map((privateKey) => ({ privateKey })),
+      nonceStorePath: env.nonceStorePath,
+      deadLetterQueuePath: env.deadLetterQueuePath,
+      dlqMaxAttempts: env.dlqMaxAttempts,
+      dlqMaxBackoffMs: env.dlqMaxBackoffMs,
       listeners: [
         ...(env.eth ? [new EthChainListener({
           rpcUrl: env.eth.rpcUrl,
@@ -3096,7 +3655,11 @@ if (require.main === module) {
       ],
     });
 
-    const healthServer = startHealthServer(service, env.healthPort);
+    const healthServer = startHealthServer(
+      service,
+      env.healthPort,
+      process.env.ADMIN_AUTH_TOKEN,
+    );
 
     service.start();
 

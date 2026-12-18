@@ -72,7 +72,12 @@ export function toSingleScVal(arg: any): xdr.ScVal {
     if (!type) {
       return nativeToScVal(value);
     }
-    return nativeToScVal(value, elementType ? { type, elementType } : { type });
+    // `nativeToScVal`'s typings only declare `type`; `elementType` is still
+    // forwarded for vec/option arguments, so widen the options object.
+    const options = (elementType ? { type, elementType } : { type }) as Parameters<
+      typeof nativeToScVal
+    >[1];
+    return nativeToScVal(value, options);
   }
 
   if (arg === null || arg === undefined) {
