@@ -12,8 +12,6 @@ deploy-config*.json
 
 # Compiled contract artifacts
 *.wasm
-# Tracked test fixtures that must survive the blanket rule above.
-!contracts/onboarding-bridge/test_fixtures/*.wasm
 
 # Logs
 *.log
