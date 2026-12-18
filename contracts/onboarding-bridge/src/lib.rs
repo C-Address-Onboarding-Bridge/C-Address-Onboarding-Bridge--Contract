@@ -397,6 +397,28 @@ pub struct BridgeConfigData {
     pub allowlist_mode: bool,
 }
 
+/// Snapshot of the contract-wide settings exposed by individual query methods.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigSnapshot {
+    pub fee_bps: u32,
+    pub referral_rate_bps: u32,
+    pub minimum_amount: i128,
+    pub max_withdraw_per_tx: i128,
+    pub max_withdraw_per_window: i128,
+    pub max_instance_ttl: u32,
+    pub max_persistent_ttl: u32,
+    pub max_allowed_ttl: u32,
+    pub critical_entry_ttl_threshold: u32,
+    pub relayer_threshold: u32,
+    pub fee_tiers: Vec<FeeTier>,
+    pub loyalty_token: Option<Address>,
+    pub loyalty_reward_bps: u32,
+    pub loyalty_min_qualifying_amount: i128,
+    pub paused: bool,
+    pub allowlist_mode: bool,
+}
+
 /// Packed per-asset counters stored in a single persistent-storage entry.
 ///
 /// All three counters are updated atomically to reduce storage round-trips.
@@ -6043,6 +6065,41 @@ impl OnboardingBridge {
             MAX_ALLOWED_TTL,
             CRITICAL_ENTRY_TTL_THRESHOLD,
         ))
+    }
+
+    /// Returns contract-wide settings that are also available through
+    /// individual configuration queries. Asset- and address-scoped settings
+    /// remain available through their parameterized query methods.
+    pub fn query_config(env: Env) -> Result<ConfigSnapshot, BridgeError> {
+        check_initialized(&env)?;
+        let fee_tiers = read_fee_tiers(&env).unwrap_or_else(|| {
+            let mut tiers = Vec::new(&env);
+            tiers.push_back(FeeTier {
+                min_volume: 0,
+                max_volume: i128::MAX,
+                fee_bps: read_fee_bps(&env),
+            });
+            tiers
+        });
+
+        Ok(ConfigSnapshot {
+            fee_bps: read_fee_bps(&env),
+            referral_rate_bps: read_referral_rate(&env),
+            minimum_amount: read_minimum_amount(&env),
+            max_withdraw_per_tx: read_max_withdraw_per_tx(&env),
+            max_withdraw_per_window: read_max_withdraw_per_window(&env),
+            max_instance_ttl: read_max_instance_ttl(&env),
+            max_persistent_ttl: read_max_persistent_ttl(&env),
+            max_allowed_ttl: MAX_ALLOWED_TTL,
+            critical_entry_ttl_threshold: CRITICAL_ENTRY_TTL_THRESHOLD,
+            relayer_threshold: relayer_threshold(&env),
+            fee_tiers,
+            loyalty_token: read_loyalty_token(&env),
+            loyalty_reward_bps: read_loyalty_reward_bps(&env),
+            loyalty_min_qualifying_amount: read_loyalty_min_qualifying_amount(&env),
+            paused: read_paused(&env),
+            allowlist_mode: allowlist_mode(&env),
+        })
     }
 
     // -----------------------------------------------------------------------

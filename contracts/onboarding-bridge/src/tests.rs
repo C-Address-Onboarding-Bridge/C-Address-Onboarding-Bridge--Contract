@@ -53,6 +53,39 @@ fn check_balance(env: &Env, token_id: &Address, addr: &Address) -> i128 {
     token.balance(addr)
 }
 
+#[test]
+fn test_query_config_matches_individual_queries() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &125u32, &None);
+
+    let snapshot = bridge.query_config();
+    let (max_instance_ttl, max_persistent_ttl, max_allowed_ttl, critical_threshold) =
+        bridge.query_ttl_config();
+
+    assert_eq!(snapshot.fee_bps, bridge.query_fee_bps());
+    assert_eq!(snapshot.referral_rate_bps, bridge.query_referral_rate());
+    assert_eq!(snapshot.minimum_amount, bridge.query_minimum_amount());
+    assert_eq!(
+        snapshot.max_withdraw_per_tx,
+        bridge.query_max_withdraw_per_tx()
+    );
+    assert_eq!(
+        snapshot.max_withdraw_per_window,
+        bridge.query_max_withdraw_per_window()
+    );
+    assert_eq!(snapshot.max_instance_ttl, max_instance_ttl);
+    assert_eq!(snapshot.max_persistent_ttl, max_persistent_ttl);
+    assert_eq!(snapshot.max_allowed_ttl, max_allowed_ttl);
+    assert_eq!(snapshot.critical_entry_ttl_threshold, critical_threshold);
+    assert_eq!(snapshot.relayer_threshold, bridge.query_relayer_threshold());
+    assert_eq!(snapshot.fee_tiers, bridge.query_fee_tiers());
+    assert_eq!(snapshot.paused, bridge.query_is_paused());
+    assert_eq!(snapshot.allowlist_mode, bridge.query_allowlist_mode());
+}
+
 /// Advances the ledger's timestamp to `timestamp`.
 ///
 /// soroban-sdk 22 mutates ledger state through `testutils::Ledger` trait
