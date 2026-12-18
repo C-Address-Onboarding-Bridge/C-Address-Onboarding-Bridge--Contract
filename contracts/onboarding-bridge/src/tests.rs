@@ -86,6 +86,41 @@ fn test_query_config_matches_individual_queries() {
     assert_eq!(snapshot.allowlist_mode, bridge.query_allowlist_mode());
 }
 
+#[test]
+fn test_query_simulate_fund_includes_capped_fee_referral_and_loyalty() {
+    let env = Env::default();
+    let (admin, source, fee_collector) = create_test_users(&env);
+    let (bridge_id, asset) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &200u32, &None);
+
+    let mut tiers = Vec::new(&env);
+    tiers.push_back(FeeTier {
+        min_volume: 0,
+        max_volume: i128::MAX,
+        fee_bps: 150,
+    });
+    bridge.set_fee_tiers(&tiers, &None);
+    bridge.set_asset_fee_cap(&asset, &100u32, &None);
+    bridge.set_referral_rate(&2_500u32, &None);
+    bridge.set_loyalty_token(&asset, &100u32, &0i128, &None);
+
+    let simulation = bridge.query_simulate_fund(
+        &source,
+        &asset,
+        &100_000i128,
+        &Some(Address::generate(&env)),
+    );
+
+    assert_eq!(simulation.gross_amount, 100_000);
+    assert_eq!(simulation.fee, 1_000);
+    assert_eq!(simulation.referral_share, 250);
+    assert_eq!(simulation.loyalty_reward, 990);
+    assert_eq!(simulation.net_amount, 99_000);
+    assert_eq!(bridge.query_accrued_fees(&asset), 0);
+    assert_eq!(bridge.query_total_bridged(&asset), 0);
+}
+
 /// Advances the ledger's timestamp to `timestamp`.
 ///
 /// soroban-sdk 22 mutates ledger state through `testutils::Ledger` trait

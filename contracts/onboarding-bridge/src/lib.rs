@@ -419,6 +419,17 @@ pub struct ConfigSnapshot {
     pub allowlist_mode: bool,
 }
 
+/// Fee and reward breakdown for a hypothetical funding operation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FundSimulation {
+    pub gross_amount: i128,
+    pub fee: i128,
+    pub referral_share: i128,
+    pub loyalty_reward: i128,
+    pub net_amount: i128,
+}
+
 /// Packed per-asset counters stored in a single persistent-storage entry.
 ///
 /// All three counters are updated atomically to reduce storage round-trips.
@@ -1059,6 +1070,20 @@ fn calculate_fee(amount: i128, fee_bps: u32) -> Result<i128, BridgeError> {
     } else {
         Ok(quotient)
     }
+}
+
+fn calculate_effective_fee(
+    env: &Env,
+    source: &Address,
+    asset: &Address,
+    gross_amount: i128,
+) -> Result<(u32, i128, i128), BridgeError> {
+    let global_fee_bps = read_fee_bps(env);
+    let tiered_fee_bps = get_tiered_fee_bps(env, source, asset, global_fee_bps);
+    let effective_fee_bps = get_effective_fee_bps(env, asset, tiered_fee_bps);
+    let fee = calculate_fee(gross_amount, effective_fee_bps)?;
+    let net_amount = safe_math::safe_sub(gross_amount, fee)?;
+    Ok((effective_fee_bps, fee, net_amount))
 }
 
 /// Splits `total_fee` across `weights` proportionally, rounding each share up
@@ -2258,11 +2283,7 @@ impl OnboardingBridge {
         source.require_auth();
         consume_nonce(&env, &source, nonce)?;
 
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
-        let effective_fee_bps = get_effective_fee_bps(&env, &asset, tiered_fee_bps);
-        let fee = calculate_fee(amount, effective_fee_bps)?;
-        let net_amount = safe_math::safe_sub(amount, fee)?;
+        let (_, fee, net_amount) = calculate_effective_fee(&env, &source, &asset, amount)?;
 
         let token_client = token::Client::new(&env, &asset);
         let contract_addr = env.current_contract_address();
@@ -3378,11 +3399,7 @@ impl OnboardingBridge {
         let contract_addr = env.current_contract_address();
         token_client.transfer(&source, &contract_addr, &amount);
 
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
-        let effective_fee_bps = get_effective_fee_bps(&env, &asset, tiered_fee_bps);
-        let fee = calculate_fee(amount, effective_fee_bps)?;
-        let net_amount = safe_math::safe_sub(amount, fee)?;
+        let (_, fee, net_amount) = calculate_effective_fee(&env, &source, &asset, amount)?;
 
         if net_amount > 0 {
             token_client.transfer(&contract_addr, &target, &net_amount);
@@ -3624,13 +3641,55 @@ impl OnboardingBridge {
         amount: i128,
     ) -> Result<(u32, i128, i128), BridgeError> {
         check_initialized(&env)?;
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
-        let cap = read_asset_fee_cap(&env, &asset);
-        let effective_fee_bps = tiered_fee_bps.min(cap);
-        let fee = calculate_fee(amount, effective_fee_bps)?;
-        let net = safe_math::safe_sub(amount, fee)?;
-        Ok((effective_fee_bps, fee, net))
+        calculate_effective_fee(&env, &source, &asset, amount)
+    }
+
+    /// Simulates the fee, referral split, loyalty reward, and net amount for
+    /// a funding operation without changing contract state.
+    ///
+    /// The fee calculation uses the same tier and asset-cap resolution as
+    /// `fund_c_address`. Loyalty reward is zero when no loyalty token is
+    /// configured or the net amount is below its qualifying minimum. The
+    /// reward assumes a recipient distinct from `source`, as this query does
+    /// not take a recipient argument.
+    pub fn query_simulate_fund(
+        env: Env,
+        source: Address,
+        asset: Address,
+        gross_amount: i128,
+        referrer: Option<Address>,
+    ) -> Result<FundSimulation, BridgeError> {
+        check_initialized(&env)?;
+        if gross_amount <= 0 || gross_amount < read_minimum_amount(&env) {
+            return Err(BridgeError::InvalidAmount);
+        }
+        if referrer.as_ref() == Some(&source) {
+            return Err(BridgeError::InvalidReferrer);
+        }
+
+        let (_, fee, net_amount) =
+            calculate_effective_fee(&env, &source, &asset, gross_amount)?;
+        let referral_share = if referrer.is_some() {
+            calculate_fee(fee, read_referral_rate(&env))?
+        } else {
+            0
+        };
+        let loyalty_reward = if read_loyalty_token(&env).is_some()
+            && read_loyalty_reward_bps(&env) > 0
+            && net_amount >= read_loyalty_min_qualifying_amount(&env)
+        {
+            calculate_fee(net_amount, read_loyalty_reward_bps(&env))?
+        } else {
+            0
+        };
+
+        Ok(FundSimulation {
+            gross_amount,
+            fee,
+            referral_share,
+            loyalty_reward,
+            net_amount,
+        })
     }
 
     /// Returns the cumulative net amount of `asset` that has been delivered to
