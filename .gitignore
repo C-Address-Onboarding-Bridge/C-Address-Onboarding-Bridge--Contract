@@ -5,15 +5,15 @@ dist/
 # Node
 node_modules/
 
-# Deployment secrets — never commit these
-deploy-config.json
-deploy-config.mainnet.json
-deploy-config.testnet.json
-deploy-config.dev.json
+# Deployment secrets — never commit these (any non-example deploy config)
+deploy-config*.json
+!deploy-config*.example.json
 .env
 
 # Compiled contract artifacts
 *.wasm
+# Tracked test fixtures that must survive the blanket rule above.
+!contracts/onboarding-bridge/test_fixtures/*.wasm
 
 # Logs
 *.log
