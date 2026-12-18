@@ -460,6 +460,18 @@ export interface PendingUpgrade {
   expiresAfterLedger: number;
 }
 
+/**
+ * A pending two-phase role handover (`propose_new_admin` /
+ * `propose_new_fee_collector`) that has not been accepted or cleared yet.
+ */
+export interface PendingTransfer {
+  /** Proposed successor's G-address. */
+  address: string;
+
+  /** Ledger sequence after which the proposal can no longer be accepted. */
+  expiresAfterLedger: number;
+}
+
 export interface MetaFundParams {
   /**
    * 32-byte hex-encoded SHA-256 hash of the Stellar network passphrase.

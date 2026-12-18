@@ -26,6 +26,7 @@ import {
   ExecuteUpgradeOptions,
   CancelUpgradeOptions,
   PendingUpgrade,
+  PendingTransfer,
   ExecuteMetaFundOptions,
   MetaFundParams,
   ReclaimTokensOptions,
@@ -2936,7 +2937,31 @@ export class OnboardingBridgeSDK {
    * @throws {Error} On RPC failure.
    */
   async getPendingFeeCollectorProposal(): Promise<PendingTransfer | null> {
-    return this.getPendingTransfer('query_pending_fee_collector', 'fee collector');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_pending_fee_collector' },
+      () => this.provider.simulateTransaction(this.buildSimulationTx('query_pending_fee_collector', [])),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get pending fee collector proposal: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    if (!scVal) return null;
+    const native = scValToNative(scVal) as any;
+    if (!native) return null;
+    // The contract stores `{ address, expires_after_ledger }`; older
+    // deployments returned the bare address with no expiry.
+    const address = native.address ?? native;
+    const expiresAfterLedger =
+      native.expires_after_ledger ?? native.expiresAfterLedger;
+    if (!address) return null;
+    return {
+      address: address.toString(),
+      expiresAfterLedger: Number(expiresAfterLedger ?? 0),
+    };
   }
 
   /**
