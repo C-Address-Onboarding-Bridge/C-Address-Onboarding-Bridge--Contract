@@ -179,6 +179,8 @@ pub enum BridgeError {
     ContractDeactivated = 40,
     /// The `targets` array passed to `batch_fund_c_address` exceeds `MAX_BATCH_SIZE` (100).
     BatchTooLarge = 41,
+    /// `batch_claim_timelocked` exceeds `MAX_TIMELOCK_CLAIM_BATCH_SIZE` (25).
+    TimelockClaimBatchTooLarge = 58,
     /// An address's strkey representation exceeds `MAX_STRKEY_LEN` (64) bytes.
     InvalidAddress = 42,
     /// The same relayer pubkey appeared more than once in `sigs`.
@@ -210,7 +212,7 @@ pub enum BridgeError {
     InvalidFeeBps = 56,
     /// A pending admin or fee-collector proposal has passed its expiry ledger.
     PendingTransferExpired = 57,
-    // Next free discriminant: 58. Always take the next unused value here and
+    // Next free discriminant: 59. Always take the next unused value here and
     // never renumber an existing variant — clients match on these values.
 }
 
@@ -320,6 +322,7 @@ pub enum DataKey {
 const MAX_FEE_BPS: u32 = 1_000;
 const FEE_DENOMINATOR: i128 = 10_000;
 const MAX_BATCH_SIZE: u32 = 100;
+const MAX_TIMELOCK_CLAIM_BATCH_SIZE: u32 = 25;
 /// Maximum number of tiers accepted by `set_fee_tiers`. `get_tiered_fee_bps`
 /// / `find_current_tier` scan the full tier list linearly on every funding
 /// call, so this bounds the per-call cost of that scan.
@@ -879,6 +882,43 @@ fn save_timelock_entry(env: &Env, id: u64, entry: &TimelockEntry) {
 
 fn read_timelock_entry(env: &Env, id: u64) -> Option<TimelockEntry> {
     env.storage().persistent().get(&DataKey::Timelock(id))
+}
+
+fn claim_timelocked_inner(env: &Env, id: u64) -> Result<(), BridgeError> {
+    check_initialized(env)?;
+    check_recovery_allowed(env)?;
+
+    let mut entry = read_timelock_entry(env, id).ok_or(BridgeError::TimelockNotFound)?;
+    if entry.claimed || entry.cancelled {
+        return Err(BridgeError::Unauthorized);
+    }
+    if env.ledger().timestamp() < entry.release_time {
+        return Err(BridgeError::TimelockNotMatured);
+    }
+    entry.target.require_auth();
+
+    entry.claimed = true;
+    save_timelock_entry(env, id, &entry);
+
+    let global_fee_bps = read_fee_bps(env);
+    let tiered_fee_bps = get_tiered_fee_bps(env, &entry.source, &entry.asset, global_fee_bps);
+    let effective_fee_bps = get_effective_fee_bps(env, &entry.asset, tiered_fee_bps);
+    let fee = calculate_fee(entry.amount, effective_fee_bps)?;
+    let net_amount = safe_math::safe_sub(entry.amount, fee)?;
+
+    decrement_locked_timelock(env, &entry.asset, entry.amount)?;
+    if net_amount > 0 {
+        let token_client = token::Client::new(env, &entry.asset);
+        token_client.transfer(&env.current_contract_address(), &entry.target, &net_amount);
+    }
+    update_asset_counters(env, &entry.asset, fee, net_amount)?;
+    extend_instance_ttl(env);
+
+    env.events().publish(
+        ("TimelockClaimed", entry.target.clone()),
+        (id, net_amount, fee, entry.asset.clone()),
+    );
+    Ok(())
 }
 
 fn increment_user_deposit(
@@ -5581,39 +5621,22 @@ impl OnboardingBridge {
     /// timelock deposits are not stranded.
     pub fn claim_timelocked(env: Env, id: u64) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
+        claim_timelocked_inner(&env, id)
+    }
+
+    /// Claims several matured timelock entries atomically.
+    ///
+    /// At most `MAX_TIMELOCK_CLAIM_BATCH_SIZE` (25) IDs may be supplied. A
+    /// failure in any entry reverts the entire batch.
+    pub fn batch_claim_timelocked(env: Env, ids: Vec<u64>) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
-        check_recovery_allowed(&env)?;
-
-        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
-        if entry.claimed || entry.cancelled {
-            return Err(BridgeError::Unauthorized);
+        if ids.len() > MAX_TIMELOCK_CLAIM_BATCH_SIZE {
+            return Err(BridgeError::TimelockClaimBatchTooLarge);
         }
-        if env.ledger().timestamp() < entry.release_time {
-            return Err(BridgeError::TimelockNotMatured);
+        for id in ids.iter() {
+            claim_timelocked_inner(&env, id)?;
         }
-        entry.target.require_auth();
-
-        entry.claimed = true;
-        save_timelock_entry(&env, id, &entry);
-
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &entry.source, &entry.asset, global_fee_bps);
-        let effective_fee_bps = get_effective_fee_bps(&env, &entry.asset, tiered_fee_bps);
-        let fee = calculate_fee(entry.amount, effective_fee_bps)?;
-        let net_amount = safe_math::safe_sub(entry.amount, fee)?;
-
-        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
-        if net_amount > 0 {
-            let token_client = token::Client::new(&env, &entry.asset);
-            token_client.transfer(&env.current_contract_address(), &entry.target, &net_amount);
-        }
-        update_asset_counters(&env, &entry.asset, fee, net_amount)?;
-        extend_instance_ttl(&env);
-
-        env.events().publish(
-            ("TimelockClaimed", entry.target.clone()),
-            (id, net_amount, fee, entry.asset.clone()),
-        );
         Ok(())
     }
 

@@ -4156,6 +4156,78 @@ mod timelocked_tests {
 
         assert_eq!(check_balance(&env, &loyalty_token_id, &user), 4i128);
     }
+
+    #[test]
+    fn test_batch_claim_timelocked_reverts_all_entries_on_failure() {
+        let env = Env::default();
+        env.ledger().set_timestamp(7_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &target,
+            &token_id,
+            &500i128,
+            &7_010u64,
+            &0u64,
+            &None,
+            &None,
+        );
+        advance_ledger_time(&env, 7_011);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(id);
+        ids.push_back(999_999u64);
+        assert_eq!(
+            bridge.try_batch_claim_timelocked(&ids),
+            Err(Ok(BridgeError::TimelockNotFound))
+        );
+        assert!(!bridge.query_timelocked(&id).claimed);
+        assert_eq!(check_balance(&env, &token_id, &target), 0);
+    }
+
+    #[test]
+    fn test_batch_claim_timelocked_claims_all_entries() {
+        let env = Env::default();
+        env.ledger().set_timestamp(8_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target_a = Address::generate(&env);
+        let target_b = Address::generate(&env);
+        let mut ids = Vec::new(&env);
+        for target in [&target_a, &target_b] {
+            ids.push_back(bridge.fund_c_address_timelocked(
+                &user,
+                target,
+                &token_id,
+                &500i128,
+                &8_010u64,
+                &0u64,
+                &None,
+                &None,
+            ));
+        }
+        advance_ledger_time(&env, 8_011);
+
+        bridge.batch_claim_timelocked(&ids);
+
+        assert_eq!(check_balance(&env, &token_id, &target_a), 495);
+        assert_eq!(check_balance(&env, &token_id, &target_b), 495);
+    }
+
+    #[test]
+    fn test_batch_claim_timelocked_enforces_its_limit() {
+        let env = Env::default();
+        let (bridge, _user, _token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let mut ids = Vec::new(&env);
+        for _ in 0..=25 {
+            ids.push_back(0u64);
+        }
+
+        assert_eq!(
+            bridge.try_batch_claim_timelocked(&ids),
+            Err(Ok(BridgeError::TimelockClaimBatchTooLarge))
+        );
+    }
 }
 
 /********** Commit-reveal funding tests **********/
