@@ -1,6 +1,7 @@
 # ADR-008: Linear Vesting for Timelocked Deposits
 
-**Status:** Accepted  
+**Status:** Accepted
+
 **Date:** 2026-12-18
 
 ## Context
