@@ -1975,6 +1975,24 @@ pub(crate) fn append_address_to_bytes(env: &Env, preimage: &mut Bytes, address: 
     preimage.append(&Bytes::from_slice(env, &buffer[..length]));
 }
 
+/// Stable receipt identifier for a funding call. The preimage is deliberately
+/// fixed-width for numeric fields so clients can reproduce it byte-for-byte.
+fn funding_receipt_id(
+    env: &Env,
+    source: &Address,
+    target: &Address,
+    amount: i128,
+    nonce: Option<u64>,
+) -> BytesN<32> {
+    let mut preimage = Bytes::from_slice(env, b"onboarding_bridge_receipt_v1");
+    preimage.append(&Bytes::from_slice(env, &env.ledger().sequence().to_be_bytes()));
+    append_address_to_bytes(env, &mut preimage, source);
+    append_address_to_bytes(env, &mut preimage, target);
+    preimage.append(&Bytes::from_slice(env, &amount.to_be_bytes()));
+    preimage.append(&Bytes::from_slice(env, &nonce.unwrap_or(0).to_be_bytes()));
+    env.crypto().sha256(&preimage).into()
+}
+
 // ---------------------------------------------------------------------------
 // Overflow-safe arithmetic (issue #26)
 // ---------------------------------------------------------------------------
@@ -2272,6 +2290,8 @@ impl OnboardingBridge {
 
         env.events()
             .publish(("CAddressFunded", asset, source, target), (amount, fee));
+        let receipt_id = funding_receipt_id(&env, &source, &target, amount, nonce);
+        env.events().publish(("Receipt",), receipt_id);
 
         Ok(())
     }
@@ -5478,6 +5498,8 @@ impl OnboardingBridge {
             ("TimelockCreated", source, target),
             (id, amount, asset, release_time, cliff_time),
         );
+        let receipt_id = funding_receipt_id(&env, &source, &target, amount, nonce);
+        env.events().publish(("Receipt",), receipt_id);
         Ok(id)
     }
 
