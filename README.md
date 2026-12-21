@@ -85,6 +85,7 @@ graph TD
 | Queries | `query_contract_balance` | Read the contract's raw token balance for an asset |
 | Queries | `query_is_initialized` | Check whether the contract is initialized |
 | Queries | `query_next_nonce` (`query_nonce` alias) | Read the exact next sequential nonce for a caller |
+| Admin configuration | `admin_batch` | Atomically apply fee, withdrawal-cap, minimum-amount, or allowlist changes with one nonce |
 | Queries | `query_total_bridged` | Read total net bridged amount for an asset |
 | Queries | `query_total_fees_collected` | Read total fees collected for an asset |
 | Pause and recovery | `pause` | Pause mutating bridge operations |

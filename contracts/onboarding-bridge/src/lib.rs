@@ -397,6 +397,18 @@ pub struct BridgeConfigData {
     pub allowlist_mode: bool,
 }
 
+/// Configuration changes accepted by [`OnboardingBridge::admin_batch`].
+/// The batch is limited to scalar, admin-owned settings with stable events.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdminBatchOp {
+    SetFeeBps(u32),
+    SetMaxWithdrawPerTx(i128),
+    SetMaxWithdrawPerWindow(i128),
+    SetMinimumAmount(i128),
+    SetAllowlistMode(bool),
+}
+
 /// Packed per-asset counters stored in a single persistent-storage entry.
 ///
 /// All three counters are updated atomically to reduce storage round-trips.
@@ -2478,6 +2490,67 @@ impl OnboardingBridge {
     // -----------------------------------------------------------------------
     // Fee configuration
     // -----------------------------------------------------------------------
+
+    /// Applies supported admin configuration changes atomically with one nonce.
+    /// All operations are validated before any state is written; each change
+    /// emits the same event as its standalone setter.
+    pub fn admin_batch(
+        env: Env,
+        operations: Vec<AdminBatchOp>,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if operations.len() > MAX_BATCH_SIZE {
+            return Err(BridgeError::BatchTooLarge);
+        }
+        for operation in operations.iter() {
+            match operation {
+                AdminBatchOp::SetFeeBps(value) if value > MAX_FEE_BPS => {
+                    return Err(BridgeError::FeeTooHigh)
+                }
+                AdminBatchOp::SetMaxWithdrawPerTx(value)
+                | AdminBatchOp::SetMaxWithdrawPerWindow(value)
+                | AdminBatchOp::SetMinimumAmount(value)
+                    if value < 0 => return Err(BridgeError::InvalidAmount),
+                _ => {}
+            }
+        }
+        consume_nonce(&env, &admin, nonce)?;
+        for operation in operations.iter() {
+            match operation {
+                AdminBatchOp::SetFeeBps(value) => {
+                    let old = read_fee_bps(&env);
+                    save_fee_bps(&env, &value);
+                    env.events().publish(("FeeBpsChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetMaxWithdrawPerTx(value) => {
+                    let old = read_max_withdraw_per_tx(&env);
+                    save_max_withdraw_per_tx(&env, value);
+                    env.events().publish(("MaxWithdrawPerTxChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetMaxWithdrawPerWindow(value) => {
+                    let old = read_max_withdraw_per_window(&env);
+                    save_max_withdraw_per_window(&env, value);
+                    env.events().publish(("MaxWithdrawPerWindowChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetMinimumAmount(value) => {
+                    let old = read_minimum_amount(&env);
+                    save_minimum_amount(&env, &value);
+                    env.events().publish(("MinimumAmountChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetAllowlistMode(value) => {
+                    let old = allowlist_mode(&env);
+                    set_allowlist_mode_flag(&env, value);
+                    env.events().publish(("AllowlistModeChanged", old, value), (admin.clone(),));
+                }
+            }
+        }
+        extend_instance_ttl(&env);
+        Ok(())
+    }
 
     /// Updates the global fee rate in basis points.
     ///
