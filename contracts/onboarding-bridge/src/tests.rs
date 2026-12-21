@@ -19,6 +19,29 @@ fn register_all_contracts(env: &Env) -> (Address, Address) {
     (bridge_id, token_id)
 }
 
+#[test]
+fn test_every_storage_key_is_documented() {
+    let table = include_str!("../../../docs/storage-ttl.md");
+    let variants = [
+        "Admin", "FeeCollector", "FeeBps", "Initialized", "Paused", "Blocked", "Allowlisted",
+        "AllowlistMode", "AssetWhitelist", "SourceDailyLimit", "AssetFeeCap", "Nonce",
+        "ReferralRate", "AssetStats", "Relayer", "RelayerCount", "RelayerThreshold",
+        "CrossChainNonce", "DailyUsage", "FeeTiers", "FeeTiersFor", "SourceBridgedVolume",
+        "LoyaltyToken", "LoyaltyAmountPerFund", "LoyaltyRewardBps", "LoyaltyMinQualifyingAmount",
+        "TimelockId", "Timelock", "UserDeposit", "MaxInstanceTtl", "MaxPersistentTtl",
+        "BridgeConfig", "AuthNonce", "UsedAuthNonce", "PendingUpgrade", "CurrentWasmHash",
+        "PendingAdmin", "PendingFeeCollector", "PendingAdminProposer", "PendingFeeCollectorProposer",
+        "MaxWithdrawPerTx", "MaxWithdrawPerWindow", "WithdrawWindowUsage", "MaxWithdrawPerTxFor",
+        "Entered", "MinimumAmount", "MinimumAmountFor", "CommitmentId", "Commitment", "MetaTxNonce",
+        "MetaSigner", "Deactivated", "MigratedTo", "PoolWhitelist", "AssetWhitelistEntry",
+        "PoolWhitelistEntry", "RelayerSet", "AssetWhitelistIndex", "AssetWhitelistLen",
+        "PoolWhitelistIndex", "PoolWhitelistLen", "CrossChainReserve", "KnownAssets",
+    ];
+    for variant in variants {
+        assert!(table.contains(&format!("`{variant}"), "{variant} is missing from docs/storage-ttl.md");
+    }
+}
+
 fn register_all_contracts_mocked(env: &Env) -> (Address, Address) {
     env.mock_all_auths();
     register_all_contracts(env)
