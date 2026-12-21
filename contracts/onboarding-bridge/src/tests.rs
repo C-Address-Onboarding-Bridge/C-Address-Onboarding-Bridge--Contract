@@ -4091,6 +4091,37 @@ mod timelocked_tests {
     }
 
     #[test]
+    fn test_transfer_timelocked_applies_new_beneficiary_access_checks() {
+        let env = Env::default();
+        env.ledger().set_timestamp(3_550);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let beneficiary = Address::generate(&env);
+        let blocked_beneficiary = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &beneficiary,
+            &token_id,
+            &500i128,
+            &3_650u64,
+            &0u64,
+            &None,
+            &None,
+        );
+
+        bridge.add_to_blocklist(&blocked_beneficiary, &None);
+        assert_eq!(
+            bridge.try_transfer_timelocked(&id, &blocked_beneficiary),
+            Err(Ok(BridgeError::AddressBlocked))
+        );
+
+        bridge.set_allowlist_mode(&true, &None);
+        assert_eq!(
+            bridge.try_transfer_timelocked(&id, &Address::generate(&env)),
+            Err(Ok(BridgeError::AddressNotAllowlisted))
+        );
+    }
+
+    #[test]
     fn test_timelocked_funding_uses_asset_minimum_with_global_fallback() {
         let env = Env::default();
         env.ledger().set_timestamp(3_600);
