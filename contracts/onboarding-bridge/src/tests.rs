@@ -3992,6 +3992,127 @@ mod timelocked_tests {
     }
 
     #[test]
+    fn test_extend_timelock_unlock_moves_unlock_later() {
+        let env = Env::default();
+        env.ledger().set_timestamp(2_500);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let old_unlock_time = 2_600u64;
+        let new_unlock_time = 2_700u64;
+
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &target,
+            &token_id,
+            &500i128,
+            &old_unlock_time,
+            &0u64,
+            &None,
+            &None,
+        );
+        bridge.extend_timelock_unlock(&id, &new_unlock_time);
+
+        assert_eq!(bridge.query_timelocked(&id).release_time, new_unlock_time);
+        assert_eq!(
+            bridge.try_extend_timelock_unlock(&id, &new_unlock_time),
+            Err(Ok(BridgeError::InvalidReleaseTime))
+        );
+        assert_eq!(
+            bridge.try_extend_timelock_unlock(&id, &old_unlock_time),
+            Err(Ok(BridgeError::InvalidReleaseTime))
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_extend_timelock_unlock_requires_depositor_auth() {
+        let env = Env::default();
+        env.ledger().set_timestamp(2_800);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked(
+            &user, &target, &token_id, &500i128, &2_900u64, &0u64, &None, &None,
+        );
+
+        use soroban_sdk::xdr::SorobanAuthorizationEntry;
+        env.set_auths(&[] as &[SorobanAuthorizationEntry]);
+        bridge.extend_timelock_unlock(&id, &3_000u64);
+    }
+
+    #[test]
+    fn test_transfer_timelocked_changes_claim_beneficiary() {
+        let env = Env::default();
+        env.ledger().set_timestamp(3_200);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let old_beneficiary = Address::generate(&env);
+        let new_beneficiary = Address::generate(&env);
+        let unlock_time = 3_300u64;
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &old_beneficiary,
+            &token_id,
+            &500i128,
+            &unlock_time,
+            &0u64,
+            &None,
+            &None,
+        );
+
+        bridge.transfer_timelocked(&id, &new_beneficiary);
+        assert_eq!(bridge.query_timelocked(&id).target, new_beneficiary);
+
+        advance_ledger_time(&env, unlock_time + 1);
+        bridge.claim_timelocked(&id);
+        assert_eq!(check_balance(&env, &token_id, &old_beneficiary), 0i128);
+        assert_eq!(check_balance(&env, &token_id, &new_beneficiary), 495i128);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_transfer_timelocked_requires_current_beneficiary_auth() {
+        let env = Env::default();
+        env.ledger().set_timestamp(3_400);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let beneficiary = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &beneficiary,
+            &token_id,
+            &500i128,
+            &3_500u64,
+            &0u64,
+            &None,
+            &None,
+        );
+
+        use soroban_sdk::xdr::SorobanAuthorizationEntry;
+        env.set_auths(&[] as &[SorobanAuthorizationEntry]);
+        bridge.transfer_timelocked(&id, &Address::generate(&env));
+    }
+
+    #[test]
+    fn test_timelocked_funding_uses_asset_minimum_with_global_fallback() {
+        let env = Env::default();
+        env.ledger().set_timestamp(3_600);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+
+        bridge.set_minimum_amount(&100i128, &None);
+        assert_eq!(bridge.query_asset_minimum_amount(&token_id), 100i128);
+        bridge.set_asset_minimum_amount(&token_id, &Some(200i128), &None);
+        assert_eq!(bridge.query_asset_minimum_amount(&token_id), 200i128);
+        assert_eq!(
+            bridge.try_fund_c_address_timelocked(
+                &user, &target, &token_id, &150i128, &3_700u64, &0u64, &None, &None,
+            ),
+            Err(Ok(BridgeError::InvalidAmount))
+        );
+
+        bridge.set_asset_minimum_amount(&token_id, &None, &None);
+        assert_eq!(bridge.query_asset_minimum_amount(&token_id), 100i128);
+    }
+
+    #[test]
     fn test_timelocked_cliff_time_after_release_fails() {
         let env = Env::default();
         env.ledger().set_timestamp(3_000);

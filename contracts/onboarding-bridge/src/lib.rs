@@ -2224,7 +2224,7 @@ impl OnboardingBridge {
                 return Err(BridgeError::TransactionExpired);
             }
         }
-        if amount <= 0 || amount < read_minimum_amount(&env) {
+        if amount <= 0 || amount < read_asset_minimum_amount(&env, &asset) {
             return Err(BridgeError::InvalidAmount);
         }
 
@@ -2362,7 +2362,7 @@ impl OnboardingBridge {
         check_asset_whitelisted(&env, &asset)?;
 
         // Validate every amount before any tokens move.
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &asset);
         let mut total: i128 = 0;
         for amount in amounts.iter() {
             if amount <= 0 || amount < minimum_amount {
@@ -3019,6 +3019,44 @@ impl OnboardingBridge {
         Ok(read_minimum_amount(&env))
     }
 
+    /// Set or clear the minimum funding amount for one asset.
+    ///
+    /// When `amount` is `None`, the override is removed and all funding paths
+    /// fall back to the global minimum set by `set_minimum_amount`.
+    pub fn set_asset_minimum_amount(
+        env: Env,
+        asset: Address,
+        amount: Option<i128>,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        if let Some(value) = amount {
+            if value < 0 {
+                return Err(BridgeError::InvalidAmount);
+            }
+        }
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+        let old_amount = read_asset_minimum_amount(&env, &asset);
+        save_asset_minimum_amount(&env, &asset, amount);
+        let new_amount = read_asset_minimum_amount(&env, &asset);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("AssetMinimumAmountChanged", asset),
+            (admin, old_amount, new_amount),
+        );
+        Ok(())
+    }
+
+    /// Return the effective minimum for `asset`, including the global fallback.
+    pub fn query_asset_minimum_amount(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_asset_minimum_amount(&env, &asset))
+    }
+
     /// Withdraws accrued protocol fees to the fee collector.
     ///
     /// Transfers `amount` of `asset` from the contract to the fee collector and
@@ -3331,7 +3369,7 @@ impl OnboardingBridge {
         if amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &asset);
         if amount < minimum_amount {
             return Err(BridgeError::InvalidAmount);
         }
@@ -5033,7 +5071,7 @@ impl OnboardingBridge {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
         check_not_paused(&env)?;
-        if amount <= 0 || amount < read_minimum_amount(&env) {
+        if amount <= 0 || amount < read_asset_minimum_amount(&env, &asset) {
             return Err(BridgeError::InvalidAmount);
         }
         check_access(&env, &target)?;
@@ -5409,7 +5447,7 @@ impl OnboardingBridge {
                 return Err(BridgeError::TransactionExpired);
             }
         }
-        if amount <= 0 || amount < read_minimum_amount(&env) {
+        if amount <= 0 || amount < read_asset_minimum_amount(&env, &asset) {
             return Err(BridgeError::InvalidAmount);
         }
         let now = env.ledger().timestamp();
@@ -5461,6 +5499,77 @@ impl OnboardingBridge {
             (id, amount, asset, release_time, cliff_time),
         );
         Ok(id)
+    }
+
+    /// Move an unclaimed timelock's unlock time later.
+    ///
+    /// Only the original depositor may extend a schedule. Moving an unlock time
+    /// earlier (or leaving it unchanged) is rejected so an extension can never
+    /// weaken the beneficiary's agreed vesting schedule.
+    pub fn extend_timelock_unlock(
+        env: Env,
+        id: u64,
+        new_unlock_time: u64,
+    ) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        check_recovery_allowed(&env)?;
+
+        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
+        if entry.claimed || entry.cancelled || entry.claimed_amount > 0 {
+            return Err(BridgeError::Unauthorized);
+        }
+        if new_unlock_time <= entry.release_time
+            || new_unlock_time
+                > env
+                    .ledger()
+                    .timestamp()
+                    .saturating_add(MAX_TIMELOCK_DELAY_SECONDS)
+        {
+            return Err(BridgeError::InvalidReleaseTime);
+        }
+
+        entry.source.require_auth();
+        let old_unlock_time = entry.release_time;
+        entry.release_time = new_unlock_time;
+        save_timelock_entry(&env, id, &entry);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("TimelockUnlockExtended", entry.source),
+            (id, old_unlock_time, new_unlock_time),
+        );
+        Ok(())
+    }
+
+    /// Transfer the claim right of an unclaimed timelock to a new beneficiary.
+    ///
+    /// The current beneficiary authorizes the handoff. The replacement is run
+    /// through the same blocklist and allowlist gate as a newly funded target.
+    pub fn transfer_timelocked(
+        env: Env,
+        id: u64,
+        new_beneficiary: Address,
+    ) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        check_recovery_allowed(&env)?;
+
+        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
+        if entry.claimed || entry.cancelled || entry.claimed_amount > 0 {
+            return Err(BridgeError::Unauthorized);
+        }
+        check_access(&env, &new_beneficiary)?;
+
+        let old_beneficiary = entry.target.clone();
+        old_beneficiary.require_auth();
+        entry.target = new_beneficiary.clone();
+        save_timelock_entry(&env, id, &entry);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("TimelockBeneficiaryTransferred", old_beneficiary, new_beneficiary),
+            id,
+        );
+        Ok(())
     }
 
     /// Claims a matured timelock entry, releasing the net tokens to `target`.
@@ -6363,7 +6472,7 @@ impl OnboardingBridge {
         if amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &asset);
         if amount < minimum_amount {
             return Err(BridgeError::InvalidAmount);
         }
@@ -6542,7 +6651,7 @@ impl OnboardingBridge {
         if source_amount <= 0 || min_target_amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        if source_amount < read_minimum_amount(&env) {
+        if source_amount < read_asset_minimum_amount(&env, &source_asset) {
             return Err(BridgeError::InvalidAmount);
         }
         // A swap into the same asset is a no-op that would still charge the
@@ -6815,7 +6924,7 @@ impl OnboardingBridge {
         if params.amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &params.asset);
         if params.amount < minimum_amount {
             return Err(BridgeError::InvalidAmount);
         }
