@@ -59,6 +59,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Bytes,
     BytesN, Env, IntoVal, Map, Val, Vec,
@@ -229,6 +230,9 @@ pub enum DataKey {
     Blocked(Address),
     Allowlisted(Address),
     AllowlistMode,
+    ApprovalPolicy,
+    ApprovalEpoch,
+    HighRiskApproval(u64, BytesN<32>),
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
     AssetFeeCap(Address),
@@ -924,6 +928,62 @@ fn save_fee_bps(env: &Env, fee_bps: &u32) {
     let mut config = read_config(env);
     config.fee_bps = *fee_bps;
     save_config(env, &config);
+}
+
+/// Exact operation approved by a quorum. No wildcard approvals are supported.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HighRiskAction {
+    Upgrade(BytesN<32>, Option<u64>),
+    ExecuteUpgrade(BytesN<32>, Option<u64>),
+    Migrate(Address, bool, Option<u64>),
+    Withdraw(Address, i128, Option<u64>),
+    Configure(bool, Vec<Address>, u32),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalPolicy {
+    pub enabled: bool,
+    pub approvers: Vec<Address>,
+    pub threshold: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+struct ActionApprovals {
+    voters: Vec<Address>,
+    expires_at: u64,
+    admin: Address,
+    collector: Address,
+}
+
+fn approval_policy(env: &Env) -> ApprovalPolicy {
+    env.storage().instance().get(&DataKey::ApprovalPolicy).unwrap_or(ApprovalPolicy {
+        enabled: false, approvers: Vec::new(env), threshold: 0,
+    })
+}
+
+fn approval_key(env: &Env, action: &HighRiskAction) -> DataKey {
+    let epoch: u64 = env.storage().instance().get(&DataKey::ApprovalEpoch).unwrap_or(0);
+    DataKey::HighRiskApproval(epoch, env.crypto().sha256(&action.clone().to_xdr(env)).into())
+}
+
+fn consume_high_risk_approval(env: &Env, action: HighRiskAction) -> Result<(), BridgeError> {
+    let policy = approval_policy(env);
+    if !policy.enabled { return Ok(()); }
+    let key = approval_key(env, &action);
+    let approvals: ActionApprovals = env.storage().temporary().get(&key)
+        .ok_or(BridgeError::BelowThreshold)?;
+    if approvals.expires_at <= env.ledger().timestamp()
+        || approvals.admin != read_admin(env)
+        || approvals.collector != read_fee_collector(env)
+        || approvals.voters.len() < policy.threshold {
+        return Err(BridgeError::BelowThreshold);
+    }
+    env.storage().temporary().remove(&key);
+    env.events().publish(("HighRiskExecuted",), action);
+    Ok(())
 }
 
 fn read_fee_bps(env: &Env) -> u32 {
@@ -2532,6 +2592,89 @@ impl OnboardingBridge {
         Ok(())
     }
 
+    pub fn query_approval_policy(env: Env) -> ApprovalPolicy {
+        approval_policy(&env)
+    }
+
+    /// Change the optional quorum. Enabling/rotation requires acceptance by
+    /// the new quorum; an enabled old policy must also approve the change.
+    pub fn configure_approvals(
+        env: Env, enabled: bool, approvers: Vec<Address>, threshold: u32,
+        accepting: Vec<Address>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        read_admin(&env).require_auth();
+        if approvers.len() > 20 || accepting.len() > 20 {
+            return Err(BridgeError::ThresholdExceedsRelayers);
+        }
+        if enabled && (threshold == 0 || threshold > approvers.len()) {
+            return Err(BridgeError::BelowThreshold);
+        }
+        if !enabled && (!approvers.is_empty() || threshold != 0 || !accepting.is_empty()) {
+            return Err(BridgeError::Unauthorized);
+        }
+        let mut distinct = Vec::new(&env);
+        for address in approvers.iter() {
+            if distinct.contains(&address) { return Err(BridgeError::Unauthorized); }
+            distinct.push_back(address);
+        }
+        let mut accepted = Vec::new(&env);
+        for address in accepting.iter() {
+            if !approvers.contains(&address) || accepted.contains(&address) {
+                return Err(BridgeError::Unauthorized);
+            }
+            address.require_auth();
+            accepted.push_back(address);
+        }
+        if enabled && accepted.len() < threshold { return Err(BridgeError::BelowThreshold); }
+        consume_high_risk_approval(&env, HighRiskAction::Configure(enabled, approvers.clone(), threshold))?;
+        let epoch: u64 = env.storage().instance().get(&DataKey::ApprovalEpoch).unwrap_or(0);
+        let next = epoch.checked_add(1).ok_or(BridgeError::Overflow)?;
+        let policy = ApprovalPolicy { enabled, approvers, threshold };
+        env.storage().instance().set(&DataKey::ApprovalEpoch, &next);
+        env.storage().instance().set(&DataKey::ApprovalPolicy, &policy);
+        extend_instance_ttl(&env);
+        env.events().publish(("ApprovalPolicyChanged",), (next, policy));
+        Ok(())
+    }
+
+    /// Approve exact arguments for at most 24 hours. Votes are one-use and
+    /// invalidated by policy or privileged-role changes.
+    pub fn approve_high_risk(
+        env: Env, approver: Address, action: HighRiskAction, expires_at: u64,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        let policy = approval_policy(&env);
+        if !policy.enabled || !policy.approvers.contains(&approver) {
+            return Err(BridgeError::Unauthorized);
+        }
+        approver.require_auth();
+        let now = env.ledger().timestamp();
+        if expires_at <= now || expires_at > now.saturating_add(86_400) {
+            return Err(BridgeError::TransactionExpired);
+        }
+        let key = approval_key(&env, &action);
+        let previous: Option<ActionApprovals> = env.storage().temporary().get(&key);
+        let mut approvals = match previous {
+            Some(value) if value.expires_at > now && value.admin == read_admin(&env)
+                && value.collector == read_fee_collector(&env) => value,
+            _ => ActionApprovals {
+                voters: Vec::new(&env), expires_at,
+                admin: read_admin(&env), collector: read_fee_collector(&env),
+            },
+        };
+        if approvals.voters.contains(&approver) { return Err(BridgeError::DuplicateNonce); }
+        if approvals.expires_at != expires_at { return Err(BridgeError::Unauthorized); }
+        approvals.voters.push_back(approver.clone());
+        env.storage().temporary().set(&key, &approvals);
+        let ttl = 17_280u32.min(env.storage().max_ttl());
+        env.storage().temporary().extend_ttl(&key, ttl, ttl);
+        extend_instance_ttl(&env);
+        env.events().publish(("HighRiskApproved", approver), (action, expires_at));
+        Ok(())
+    }
+
     /// Sets a maximum daily transfer limit for a specific `(source, asset)` pair.
     ///
     /// Once set, any `fund_c_address` call from `source` using `asset` that
@@ -3076,6 +3219,7 @@ impl OnboardingBridge {
         // Only the current fee collector may withdraw accrued fees.
         let fee_collector = read_fee_collector(&env);
         fee_collector.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::Withdraw(asset.clone(), amount, nonce))?;
         consume_nonce(&env, &fee_collector, nonce)?;
 
         if amount <= 0 {
@@ -3776,6 +3920,7 @@ impl OnboardingBridge {
         check_not_deactivated(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::Upgrade(new_wasm_hash.clone(), nonce))?;
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
 
@@ -3928,6 +4073,7 @@ impl OnboardingBridge {
         check_not_deactivated(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::ExecuteUpgrade(expected_hash.clone(), nonce))?;
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
 
@@ -4038,6 +4184,7 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::Migrate(new_contract.clone(), migrate_data, nonce))?;
 
         if is_deactivated(&env) {
             return Err(BridgeError::ContractDeactivated);

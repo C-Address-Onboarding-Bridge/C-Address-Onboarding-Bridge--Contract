@@ -24,6 +24,85 @@ fn register_all_contracts_mocked(env: &Env) -> (Address, Address) {
     register_all_contracts(env)
 }
 
+mod high_risk_approvals {
+    use super::*;
+    use crate::HighRiskAction;
+
+    #[test]
+    fn quorum_withdrawal_rejects_missing_duplicate_wrong_and_consumed_votes() {
+        let env = Env::default();
+        let (id, asset) = register_all_contracts_mocked(&env);
+        let bridge = create_bridge_client(&env, &id);
+        let (admin, source, collector) = create_test_users(&env);
+        bridge.initialize(&admin, &collector, &1000, &None);
+        init_token(&env, &asset, &admin);
+        bridge.add_asset(&asset, &None);
+        mint_tokens(&env, &asset, &source, 1000);
+        bridge.fund_c_address(&source, &Address::generate(&env), &asset, &1000, &None, &None);
+        // Default mode preserves the existing fee-collector withdrawal path.
+        assert!(!bridge.query_approval_policy().enabled);
+        bridge.withdraw_fees(&asset, &1, &None);
+        let a = Address::generate(&env);
+        let b = Address::generate(&env);
+        let members = Vec::from_array(&env, [a.clone(), b.clone()]);
+        bridge.configure_approvals(&true, &members, &2, &members);
+        let action = HighRiskAction::Withdraw(asset.clone(), 10, None);
+        assert_eq!(bridge.try_withdraw_fees(&asset, &10, &None), Err(Ok(BridgeError::BelowThreshold)));
+        bridge.approve_high_risk(&a, &action, &100);
+        assert_eq!(bridge.try_approve_high_risk(&a, &action, &100), Err(Ok(BridgeError::DuplicateNonce)));
+        assert_eq!(bridge.try_withdraw_fees(&asset, &10, &None), Err(Ok(BridgeError::BelowThreshold)));
+        assert_eq!(bridge.try_approve_high_risk(&source, &action, &100), Err(Ok(BridgeError::Unauthorized)));
+        bridge.approve_high_risk(&b, &action, &100);
+        assert_eq!(bridge.try_withdraw_fees(&asset, &11, &None), Err(Ok(BridgeError::BelowThreshold)));
+        bridge.withdraw_fees(&asset, &10, &None);
+        assert_eq!(bridge.try_withdraw_fees(&asset, &10, &None), Err(Ok(BridgeError::BelowThreshold)));
+        assert_eq!(bridge.query_accrued_fees(&asset), 89);
+        bridge.approve_high_risk(&a, &action, &100);
+        bridge.approve_high_risk(&b, &action, &100);
+        env.ledger().set_timestamp(100);
+        assert_eq!(bridge.try_withdraw_fees(&asset, &10, &None), Err(Ok(BridgeError::BelowThreshold)));
+    }
+
+    #[test]
+    fn enabled_policy_cannot_be_disabled_by_admin_alone() {
+        let env = Env::default();
+        let (id, _) = register_all_contracts_mocked(&env);
+        let bridge = create_bridge_client(&env, &id);
+        let (admin, a, collector) = create_test_users(&env);
+        bridge.initialize(&admin, &collector, &100, &None);
+        let b = Address::generate(&env);
+        let members = Vec::from_array(&env, [a.clone(), b.clone()]);
+        let duplicates = Vec::from_array(&env, [a.clone(), a.clone()]);
+        assert_eq!(bridge.try_configure_approvals(&true, &duplicates, &2, &members), Err(Ok(BridgeError::Unauthorized)));
+        assert_eq!(bridge.try_configure_approvals(&true, &members, &2, &Vec::new(&env)), Err(Ok(BridgeError::BelowThreshold)));
+        bridge.configure_approvals(&true, &members, &2, &members);
+        assert_eq!(bridge.try_upgrade(&BytesN::from_array(&env, &[1; 32]), &None), Err(Ok(BridgeError::BelowThreshold)));
+        assert_eq!(bridge.try_execute_upgrade(&BytesN::from_array(&env, &[1; 32]), &None), Err(Ok(BridgeError::BelowThreshold)));
+        assert_eq!(bridge.try_emergency_migrate(&Address::generate(&env), &false, &None), Err(Ok(BridgeError::BelowThreshold)));
+        let empty = Vec::new(&env);
+        assert_eq!(bridge.try_configure_approvals(&false, &empty, &0, &empty), Err(Ok(BridgeError::BelowThreshold)));
+        let disable = HighRiskAction::Configure(false, empty.clone(), 0);
+        bridge.approve_high_risk(&a, &disable, &100);
+        bridge.approve_high_risk(&b, &disable, &100);
+        bridge.configure_approvals(&false, &empty, &0, &empty);
+        assert!(!bridge.query_approval_policy().enabled);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_vote_requires_the_approvers_authorization() {
+        let env = Env::default();
+        let (id, asset) = register_all_contracts_mocked(&env);
+        let bridge = create_bridge_client(&env, &id);
+        let (admin, approver, collector) = create_test_users(&env);
+        bridge.initialize(&admin, &collector, &100, &None);
+        let members = Vec::from_array(&env, [approver.clone()]);
+        bridge.configure_approvals(&true, &members, &1, &members);
+        env.set_auths(&[]);
+        bridge.approve_high_risk(&approver, &HighRiskAction::Withdraw(asset, 1, None), &100);
+    }
+}
+
 fn init_token(env: &Env, token_id: &Address, admin: &Address) {
     let token = TestTokenClient::new(env, token_id);
     token.initialize(admin, &7u32, &"Test".into_val(env), &"TST".into_val(env));
