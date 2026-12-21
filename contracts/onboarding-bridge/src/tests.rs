@@ -85,6 +85,47 @@ fn test_initialize() {
     assert!(bridge.query_is_initialized());
 }
 
+/// A seeded sequence of the major funding paths must conserve every token:
+/// source debits equal target credits plus the bridge's fee/lock reserves.
+#[test]
+fn test_seeded_funding_paths_conserve_balance() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts(&env);
+    init_token(&env, &token_id, &admin);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+    mint_tokens(&env, &token_id, &user, 100_000i128);
+    let target = Address::generate(&env);
+    let batch_target = Address::generate(&env);
+    let lock_target = Address::generate(&env);
+    let initial = check_balance(&env, &token_id, &user);
+
+    bridge.fund_c_address(&user, &target, &token_id, &10_000i128, &None, &None);
+    assert_eq!(initial, check_balance(&env, &token_id, &user)
+        + check_balance(&env, &token_id, &target)
+        + bridge.query_accrued_fees(&token_id));
+
+    let targets = Vec::from_array(&env, [batch_target.clone()]);
+    let amounts = Vec::from_array(&env, [7_000i128]);
+    bridge.batch_fund_c_address(&user, &targets, &amounts, &token_id, &None, &None);
+    let fee = bridge.query_accrued_fees(&token_id);
+    assert_eq!(initial, check_balance(&env, &token_id, &user)
+        + check_balance(&env, &token_id, &target)
+        + check_balance(&env, &token_id, &batch_target) + fee);
+
+    let id = bridge.fund_c_address_timelocked(
+        &user, &lock_target, &token_id, &5_000i128, &100u64, &0u64, &None, &None,
+    );
+    assert!(bridge.query_timelocked(&id).is_some());
+    assert_eq!(initial, check_balance(&env, &token_id, &user)
+        + check_balance(&env, &token_id, &target)
+        + check_balance(&env, &token_id, &batch_target)
+        + check_balance(&env, &token_id, &bridge_id));
+}
+
 #[test]
 fn test_constructor_initializes() {
     let env = Env::default();
