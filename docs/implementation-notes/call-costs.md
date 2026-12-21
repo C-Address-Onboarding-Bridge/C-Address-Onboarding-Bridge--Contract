@@ -1,5 +1,34 @@
 # Per-call resource estimates
 
+To generate fund, two-recipient batch, and representative admin calls, omit
+`calls` and provide `representative` instead:
+
+```json
+{
+  "rpcUrl": "https://soroban-testnet.stellar.org",
+  "networkPassphrase": "Test SDF Network ; September 2015",
+  "contractId": "C...YOUR_DEPLOYED_BRIDGE",
+  "representative": {
+    "source": "G...FUNDED_ACCOUNT",
+    "target": "C...RECIPIENT",
+    "asset": "C...TOKEN",
+    "amount": "10000000",
+    "feeBps": 50
+  }
+}
+```
+
+Replace placeholders with actual addresses. Each simulation observes the same
+live state: simulating pause or fee changes does not affect subsequent calls.
+For mainnet, use its RPC URL, network passphrase, and deployed addresses.
+
+The recorded fixture `scripts/fixtures/testnet-symbol-simulation.json` was
+captured on 2026-12-21 at testnet ledger 6372629 using the native asset contract's
+read-only `symbol` call. It exercises real resource/footprint XDR decoding,
+not a bridge fee benchmark. Its minimum resource fee was 6,151 stroops. The
+additional synthetic test covers fee precision above JavaScript's safe integer
+range and per-call failures. Fixture-based tests perform no network requests.
+
 Use `npm run estimate-deploy-cost -- --calls calls.json` for a table, or append
 `--json` for machine-readable output. The config has rpcUrl,
 networkPassphrase, contractId, and calls (method plus typed args).

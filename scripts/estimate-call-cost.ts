@@ -5,7 +5,24 @@ export interface CallConfig {
   rpcUrl: string;
   networkPassphrase: string;
   contractId: string;
-  calls: { method: string; args: TypedArg[] }[];
+  calls?: { method: string; args: TypedArg[] }[];
+  representative?: { source: string; target: string; asset: string; amount: string; feeBps: number };
+}
+
+/** Real addresses/amounts are supplied by the operator; no fixture balances are assumed. */
+export function representativeCalls(input: NonNullable<CallConfig['representative']>): NonNullable<CallConfig['calls']> {
+  const source = { value: input.source, type: 'address' };
+  const target = { value: input.target, type: 'address' };
+  const asset = { value: input.asset, type: 'address' };
+  const amount = { value: input.amount, type: 'i128' };
+  const none = { value: null };
+  return [
+    { method: 'fund_c_address', args: [source, target, asset, amount, none, none] },
+    { method: 'batch_fund_c_address', args: [source, { value: [target, target] }, { value: [amount, amount] }, asset, none, none] },
+    { method: 'set_fee_bps', args: [{ value: input.feeBps, type: 'u32' }, none] },
+    { method: 'pause', args: [none] },
+    { method: 'add_asset', args: [asset, none] },
+  ];
 }
 
 export interface CallEstimate {
@@ -23,12 +40,13 @@ export async function estimateCalls(
   config: CallConfig,
   server: Pick<rpc.Server, 'simulateTransaction'> = new rpc.Server(config.rpcUrl),
 ): Promise<CallEstimate[]> {
-  if (!Array.isArray(config.calls) || config.calls.length === 0 || config.calls.length > 100) {
+  const calls = config.calls ?? (config.representative ? representativeCalls(config.representative) : []);
+  if (!Array.isArray(calls) || calls.length === 0 || calls.length > 100) {
     throw new Error('calls must contain between 1 and 100 representative invocations');
   }
   const contract = new Contract(config.contractId);
   const rows: CallEstimate[] = [];
-  for (const call of config.calls) {
+  for (const call of calls) {
     try {
       const tx = buildSimulationTx(contract, call.method, call.args, config.networkPassphrase, 30);
       const result = await server.simulateTransaction(tx);
