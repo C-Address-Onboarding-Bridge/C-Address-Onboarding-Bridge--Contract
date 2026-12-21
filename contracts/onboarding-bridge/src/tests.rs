@@ -53,6 +53,68 @@ fn check_balance(env: &Env, token_id: &Address, addr: &Address) -> i128 {
     token.balance(addr)
 }
 
+#[test]
+fn expiring_allowlist_denies_funding_at_exact_timestamp() {
+    let env = Env::default();
+    let (id, token) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &id);
+    let (admin, user, collector) = create_test_users(&env);
+    bridge.initialize(&admin, &collector, &100, &None);
+    init_token(&env, &token, &admin);
+    bridge.add_asset(&token, &None);
+    let target = Address::generate(&env);
+    bridge.add_to_allowlist_with_expiry(&target, &Some(100), &None);
+    bridge.set_allowlist_mode(&true, &None);
+    env.ledger().set_timestamp(99);
+    assert!(bridge.query_is_allowlisted(&target));
+    env.ledger().set_timestamp(100);
+    assert!(!bridge.query_is_allowlisted(&target));
+    assert_eq!(bridge.try_fund_c_address(&user, &target, &token, &100, &None, &None),
+        Err(Ok(BridgeError::AddressNotAllowlisted)));
+    bridge.add_to_allowlist(&target, &None);
+    env.ledger().set_timestamp(101);
+    assert!(bridge.query_is_allowlisted(&target));
+}
+
+#[test]
+fn blocklist_reason_event_and_legacy_default() {
+    let env = Env::default();
+    let (id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &id);
+    let (admin, user, collector) = create_test_users(&env);
+    bridge.initialize(&admin, &collector, &100, &None);
+    bridge.add_to_blocklist_with_reason(&user, &3, &None);
+    assert_eq!(env.events().all().last().unwrap().2, (admin.clone(), 3u32).into_val(&env));
+    bridge.add_to_blocklist(&user, &None);
+    assert_eq!(env.events().all().last().unwrap().2, (admin, 0u32).into_val(&env));
+}
+
+#[test]
+fn referral_rates_and_earnings_are_per_partner_and_asset() {
+    let env = Env::default();
+    let (id, token) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &id);
+    let (admin, user, collector) = create_test_users(&env);
+    bridge.initialize(&admin, &collector, &1000, &None);
+    let partner = Address::generate(&env);
+    let target = Address::generate(&env);
+    bridge.set_referral_rate(&1000, &None);
+    assert_eq!(bridge.try_register_referrer(&partner, &10001), Err(Ok(BridgeError::FeeTooHigh)));
+    let second = env.register(TestToken, ());
+    for asset in [token.clone(), second.clone()] {
+        init_token(&env, &asset, &admin);
+        bridge.add_asset(&asset, &None);
+        mint_tokens(&env, &asset, &user, 10000);
+        bridge.fund_c_address_with_referral(&user, &target, &asset, &1000, &Some(partner.clone()), &None, &None);
+        assert_eq!(bridge.query_referral_earnings(&partner, &asset), 10);
+    }
+    bridge.register_referrer(&partner, &5000);
+    bridge.fund_c_address_with_referral(&user, &target, &token, &1000, &Some(partner.clone()), &None, &None);
+    assert_eq!(bridge.query_referral_earnings(&partner, &token), 60);
+    assert_eq!(bridge.query_referral_earnings(&partner, &second), 10);
+    assert_eq!(check_balance(&env, &token, &partner), 60);
+}
+
 /// Advances the ledger's timestamp to `timestamp`.
 ///
 /// soroban-sdk 22 mutates ledger state through `testutils::Ledger` trait

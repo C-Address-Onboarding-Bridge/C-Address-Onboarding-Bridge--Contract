@@ -1,5 +1,20 @@
 # C-Address Onboarding Bridge
 
+## Blocklist reason codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Unspecified (legacy default) |
+| 1 | Compliance review |
+| 2 | Expired identity verification |
+| 3 | Suspected account compromise |
+| 4 | Operator policy restriction |
+| 5–4294967295 | Deployment-specific reason; document locally |
+
+Reasons are public numeric labels; never publish personal information in events.
+See [partner access and referral accounting](docs/implementation-notes/partner-access.md)
+for expiry, compatibility, and cumulative earnings semantics.
+
 [![Docs](https://img.shields.io/badge/docs-gh--pages-blue)](https://c-address-onboarding-bridge.github.io/C-Address-Onboarding-Bridge--Contract/)
 
 A Soroban smart contract + TypeScript SDK that lets anyone fund a Soroban smart account (C-address) directly — from a CEX withdrawal, a credit card, or an existing G-address — without the user needing to understand the underlying account model.
