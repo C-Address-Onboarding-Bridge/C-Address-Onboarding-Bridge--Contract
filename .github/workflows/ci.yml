@@ -10,6 +10,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  contract-spec:
+    name: Contract specification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check README contract surface
+        run: python3 scripts/check_contract_spec.py
+
   lint:
     name: Format & Lint
     runs-on: ubuntu-latest
