@@ -536,6 +536,18 @@ pub struct PendingTransfer {
     pub expires_after_ledger: u32,
 }
 
+/// Snapshot of the bridge roles and pending role handoffs.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleSummary {
+    pub admin: Address,
+    pub fee_collector: Address,
+    pub pending_admin: Option<PendingTransfer>,
+    pub pending_fee_collector: Option<PendingTransfer>,
+    pub relayer_count: u32,
+    pub relayer_threshold: u32,
+}
+
 /// A pending commit-reveal entry created by `commit_fund`.
 ///
 /// The `amount_hash` is a domain-separated hash of the commitment parties,
@@ -3490,6 +3502,20 @@ impl OnboardingBridge {
     pub fn query_admin(env: Env) -> Result<Address, BridgeError> {
         check_initialized(&env)?;
         Ok(read_admin(&env))
+    }
+
+    /// Returns the current roles and pending role handoffs in one read-only
+    /// snapshot, using the same values as the individual role queries.
+    pub fn query_role_summary(env: Env) -> Result<RoleSummary, BridgeError> {
+        check_initialized(&env)?;
+        Ok(RoleSummary {
+            admin: read_admin(&env),
+            fee_collector: read_fee_collector(&env),
+            pending_admin: read_pending_admin(&env),
+            pending_fee_collector: read_pending_fee_collector(&env),
+            relayer_count: relayer_count(&env),
+            relayer_threshold: relayer_threshold(&env),
+        })
     }
 
     /// Returns the token balance of `c_address` for `asset`.
