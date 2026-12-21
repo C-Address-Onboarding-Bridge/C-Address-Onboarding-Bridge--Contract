@@ -127,6 +127,29 @@ fn test_seeded_funding_paths_conserve_balance() {
 }
 
 #[test]
+fn test_malicious_token_callback_is_rejected_without_state_corruption() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+    let fee_collector = Address::generate(&env);
+    let bridge_id = env.register(OnboardingBridge, ());
+    let token_id = env.register(MaliciousToken, ());
+    let token = MaliciousTokenClient::new(&env, &token_id);
+    token.initialize(&admin, &bridge_id, &token_id);
+    token.mint(&user, &10_000i128);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+    let target = Address::generate(&env);
+
+    bridge.fund_c_address(&user, &target, &token_id, &1_000i128, &None, &None);
+    assert_eq!(token.balance(&user), 9_000i128);
+    assert_eq!(token.balance(&target), 990i128);
+    assert_eq!(bridge.query_accrued_fees(&token_id), 10i128);
+}
+
+#[test]
 fn test_constructor_initializes() {
     let env = Env::default();
     env.mock_all_auths();
@@ -2178,6 +2201,52 @@ pub enum TDataKey {
 
 #[contract]
 pub struct TestToken;
+
+/// Token whose transfer attempts a nested bridge call before completing. The
+/// callback models a hostile token contract; the bridge's guard must reject it
+/// while the outer transfer remains atomic.
+#[contract]
+pub struct MaliciousToken;
+
+#[contracttype]
+enum MaliciousDataKey {
+    Admin,
+    Bridge,
+    Asset,
+    Balance(Address),
+}
+
+#[contractimpl]
+impl MaliciousToken {
+    pub fn initialize(e: Env, admin: Address, bridge: Address, asset: Address) {
+        e.storage().instance().set(&MaliciousDataKey::Admin, &admin);
+        e.storage().instance().set(&MaliciousDataKey::Bridge, &bridge);
+        e.storage().instance().set(&MaliciousDataKey::Asset, &asset);
+    }
+
+    pub fn mint(e: Env, to: Address, amount: i128) {
+        let bal: i128 = e.storage().persistent().get(&MaliciousDataKey::Balance(to.clone())).unwrap_or(0);
+        e.storage().persistent().set(&MaliciousDataKey::Balance(to), &(bal + amount));
+    }
+
+    pub fn balance(e: Env, id: Address) -> i128 {
+        e.storage().persistent().get(&MaliciousDataKey::Balance(id)).unwrap_or(0)
+    }
+
+    pub fn transfer(e: Env, from: Address, to: Address, amount: i128) {
+        let bridge: Address = e.storage().instance().get(&MaliciousDataKey::Bridge).unwrap();
+        let asset: Address = e.storage().instance().get(&MaliciousDataKey::Asset).unwrap();
+        let nested = crate::OnboardingBridgeClient::new(&e, &bridge)
+            .try_withdraw_fees(&asset, &1i128, &None);
+        assert!(matches!(nested, Err(Ok(crate::BridgeError::Reentrant))));
+        from.require_auth();
+        let from_bal = Self::balance(e.clone(), from.clone());
+        let to_bal = Self::balance(e.clone(), to.clone());
+        assert!(from_bal >= amount);
+        e.storage().persistent().set(&MaliciousDataKey::Balance(from), &(from_bal - amount));
+        e.storage().persistent().set(&MaliciousDataKey::Balance(to), &(to_bal + amount));
+    }
+}
 
 #[contractimpl]
 impl TestToken {
