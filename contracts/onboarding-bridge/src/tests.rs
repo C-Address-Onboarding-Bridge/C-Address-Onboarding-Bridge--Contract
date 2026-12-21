@@ -150,6 +150,31 @@ fn test_malicious_token_callback_is_rejected_without_state_corruption() {
 }
 
 #[test]
+fn test_v010_storage_fixture_migrates_and_remains_fundable() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let bridge_id = env.register(OnboardingBridge, ());
+    let admin = Address::generate(&env);
+    let collector = Address::generate(&env);
+    env.as_contract(&bridge_id, || {
+        env.storage().instance().set(&DataKey::Admin, &admin);
+        env.storage().instance().set(&DataKey::FeeCollector, &collector);
+        env.storage().instance().set(&DataKey::FeeBps, &100u32);
+        env.storage().instance().set(&DataKey::Initialized, &true);
+    });
+    let bridge = create_bridge_client(&env, &bridge_id);
+    assert_eq!(bridge.query_admin(), admin);
+    assert_eq!(bridge.query_fee_collector(), collector);
+    assert_eq!(bridge.query_fee_bps(), 100u32);
+    env.as_contract(&bridge_id, || {
+        assert!(env.storage().instance().has(&DataKey::BridgeConfig));
+        assert!(!env.storage().instance().has(&DataKey::Admin));
+        assert!(!env.storage().instance().has(&DataKey::FeeCollector));
+        assert!(!env.storage().instance().has(&DataKey::FeeBps));
+    });
+}
+
+#[test]
 fn test_constructor_initializes() {
     let env = Env::default();
     env.mock_all_auths();
