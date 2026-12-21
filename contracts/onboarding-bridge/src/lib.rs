@@ -252,6 +252,10 @@ pub enum DataKey {
     LoyaltyMinQualifyingAmount,
     TimelockId,
     Timelock(u64),
+    TimelockCreatedLedger(u64),
+    /// Number of ledgers after creation in which the depositor may cancel
+    /// without waiting for the release time.
+    TimelockCancelWindow,
     UserDeposit(Address, Address),
     MaxInstanceTtl,
     MaxPersistentTtl,
@@ -364,6 +368,8 @@ const MAX_TIMELOCK_DELAY_SECONDS: u64 = 10 * 365 * 86_400;
 /// Grace period after `release_time` during which only `target` may claim a
 /// timelock. Once it elapses, `source` may reclaim the unclaimed entry.
 const RECLAIM_GRACE_SECONDS: u64 = 365 * 86_400;
+/// Upper bound for the depositor's no-penalty cancellation window (~7 days).
+const MAX_TIMELOCK_CANCEL_WINDOW_LEDGERS: u32 = 120_960;
 /// Length of the rolling window used by `max_withdraw_per_window` (24 h).
 const WITHDRAW_WINDOW_SECONDS: u64 = 86_400;
 
@@ -846,6 +852,13 @@ fn save_timelock_entry(env: &Env, id: u64, entry: &TimelockEntry) {
 
 fn read_timelock_entry(env: &Env, id: u64) -> Option<TimelockEntry> {
     env.storage().persistent().get(&DataKey::Timelock(id))
+}
+
+fn read_timelock_cancel_window(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::TimelockCancelWindow)
+        .unwrap_or(0)
 }
 
 fn increment_user_deposit(
@@ -5446,6 +5459,11 @@ impl OnboardingBridge {
                 cancelled: false,
             },
         );
+        persist(
+            &env,
+            &DataKey::TimelockCreatedLedger(id),
+            &env.ledger().sequence(),
+        );
         increment_locked_timelock(&env, &asset, amount)?;
         increment_user_deposit(&env, &source, &asset, amount)?;
         // Volume is credited at deposit time (when `source` is known and
@@ -5654,6 +5672,21 @@ impl OnboardingBridge {
     pub fn query_timelocked(env: Env, id: u64) -> Result<TimelockEntry, BridgeError> {
         read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)
     }
+
+    /// Configure the depositor's cancellation grace window in ledgers.
+    pub fn set_timelock_cancel_window(env: Env, ledgers: u32, nonce: Option<u64>) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if ledgers > MAX_TIMELOCK_CANCEL_WINDOW_LEDGERS { return Err(BridgeError::InvalidTtl); }
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+        env.storage().instance().set(&DataKey::TimelockCancelWindow, &ledgers);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Returns the configured cancellation grace window in ledgers.
+    pub fn query_timelock_cancel_window(env: Env) -> u32 { read_timelock_cancel_window(&env) }
 
     // -----------------------------------------------------------------------
     // TTL management
