@@ -370,7 +370,34 @@ export type BatchProgressCallback = (
   completed: number,
   total: number,
   txHash?: string,
+  chunk?: BatchChunkProgress,
 ) => void;
+
+/**
+ * Per-chunk detail passed as the fourth argument of {@link BatchProgressCallback}
+ * (#1291). Statuses are as of submission: with a nonce, a chunk is confirmed
+ * after the callback, so a later on-chain failure shows in the returned results.
+ */
+export interface BatchChunkProgress {
+  /** 0-based index of the chunk just sent. */
+  index: number;
+  /** Total number of chunks in the batch. */
+  count: number;
+  /** Position of this chunk's first recipient in the original `targets`. */
+  offset: number;
+  /** The recipients in this chunk. */
+  targets: string[];
+  /** Their amounts, as `bigint` stroops. */
+  amounts: bigint[];
+  /** This chunk's result. */
+  result: TransactionResult;
+  /** Partial results: every chunk sent so far, in order. */
+  results: TransactionResult[];
+  /** Indexes of the chunks sent so far that were accepted. */
+  succeeded: number[];
+  /** Indexes of the chunks sent so far that failed. */
+  failed: number[];
+}
 
 // ---------------------------------------------------------------------------
 // Admin operations
