@@ -16,6 +16,9 @@ const MAX_EVENTS_PER_POLL: usize = 100;
 /// would be rejected.  This default is conservative (~= 1 hour of ledgers at
 /// ~5 s per ledger) and can be overridden via the `LOOKBACK_LEDGERS` env var.
 pub const DEFAULT_LOOKBACK_LEDGERS: i64 = 720;
+/// Version of the JSON event data envelope emitted by the indexer.
+/// Increment this when the shape or meaning of an event field changes.
+pub const EVENT_SCHEMA_VERSION: u16 = 1;
 
 /// Runs the poll loop until `token` is cancelled. Cancellation is observed
 /// between iterations (via `select!` on the inter-poll sleep) so an
@@ -459,6 +462,13 @@ fn parse_contract_event(
         }
         hex::encode(hasher.finalize())
     };
+
+    // Keep the envelope version in every event so consumers can migrate
+    // independently of the indexer deployment that produced it.
+    data.insert(
+        "schema_version".to_string(),
+        serde_json::Value::from(EVENT_SCHEMA_VERSION),
+    );
 
     Some(IndexedEvent {
         id,
