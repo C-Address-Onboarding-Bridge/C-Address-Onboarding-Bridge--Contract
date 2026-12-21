@@ -421,6 +421,17 @@ pub struct AssetCounters {
     pub locked_timelock: i128,
 }
 
+/// Read-only TVL decomposition for an asset.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TvlBreakdown {
+    pub timelocked: i128,
+    pub commitments: i128,
+    pub crosschain_reserve: i128,
+    pub accrued_fees: i128,
+    pub total: i128,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MigrationAssetState {
@@ -6237,6 +6248,21 @@ impl OnboardingBridge {
     pub fn query_accrued_fees(env: Env, asset: Address) -> Result<i128, BridgeError> {
         check_initialized(&env)?;
         Ok(read_accrued_fees(&env, &asset))
+    }
+
+    /// Returns the token value held by the bridge and its accounting buckets.
+    /// Commitments are included as zero because commit_fund does not transfer
+    /// tokens until reveal_fund; `total` therefore reconciles with the token
+    /// balance reserved for timelocks, fees, and the cross-chain reserve.
+    pub fn query_tvl(env: Env, asset: Address) -> Result<TvlBreakdown, BridgeError> {
+        check_initialized(&env)?;
+        let c = read_asset_counters(&env, &asset);
+        let reserve = read_crosschain_reserve(&env, &asset);
+        let total = safe_math::safe_add(
+            safe_math::safe_add(c.locked_timelock, c.accrued_fees)?,
+            reserve,
+        )?;
+        Ok(TvlBreakdown { timelocked: c.locked_timelock, commitments: 0, crosschain_reserve: reserve, accrued_fees: c.accrued_fees, total })
     }
 
     // -----------------------------------------------------------------------

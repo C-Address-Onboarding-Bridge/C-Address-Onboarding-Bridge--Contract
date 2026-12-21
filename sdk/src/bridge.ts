@@ -2001,6 +2001,21 @@ export class OnboardingBridgeSDK {
     return scValToNative(scVal).toString();
   }
 
+  /** Return the read-only TVL buckets tracked for an asset. */
+  async queryTvl(asset: string): Promise<{ timelocked: string; commitments: string; crosschainReserve: string; accruedFees: string; total: string }> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(this.hooks, 'simulateTransaction', { contractMethod: 'query_tvl' }, () =>
+      this.provider.simulateTransaction(this.buildSimulationTx('query_tvl', [new Address(asset)])),
+    );
+    if ('error' in result && result.error) throw new Error(`Failed to query TVL: ${result.error}`);
+    const native = scValToNative(this.requireRetval(result, 'query_tvl')) as any;
+    return {
+      timelocked: String(native.timelocked), commitments: String(native.commitments),
+      crosschainReserve: String(native.crosschain_reserve ?? native.crosschainReserve),
+      accruedFees: String(native.accrued_fees ?? native.accruedFees), total: String(native.total),
+    };
+  }
+
   /**
    * Get the contract's raw token balance for an asset.
    *
