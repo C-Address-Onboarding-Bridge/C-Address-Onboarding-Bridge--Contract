@@ -3518,6 +3518,12 @@ impl OnboardingBridge {
         read_nonce(&env, &caller)
     }
 
+    /// Returns the exact sequential nonce accepted by the next signed call
+    /// from `caller`. Meta-transaction nonces are independent and unordered.
+    pub fn query_next_nonce(env: Env, caller: Address) -> u64 {
+        read_nonce(&env, &caller)
+    }
+
     /// Simulates the fee and net amount for a given gross amount at the current
     /// global fee rate.
     ///
