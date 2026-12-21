@@ -78,6 +78,11 @@ import {
   assertSingleHopSwapRoute,
 } from './validate';
 import { withRpcRetry } from './retry';
+// #1287 cancellation, #1289 fee bumps, #1290 network presets
+import { rewrapRpcRetry } from './retry';
+import { abortableDelay, abortableProvider, scopedView, throwIfAborted, type WaitOptions } from './abort';
+import { sponsoringProvider, toSponsor } from './feeBump';
+import { resolveBridgeConfig, type NetworkBridgeConfig } from './networks';
 import { toScVals, buildSimulationTx as buildSharedSimTx } from './encoding';
 import {
   rpc,
@@ -256,6 +261,8 @@ export class OnboardingBridgeSDK {
   private provider: rpc.Server;
   private networkPassphrase: string;
   private hooks: ObservabilityHooks | undefined;
+  /** Set only on a {@link OnboardingBridgeSDK.withSignal} view (#1287). */
+  declare private abortSignal?: AbortSignal;
 
   /**
    * Create a new SDK instance.
@@ -278,7 +285,8 @@ export class OnboardingBridgeSDK {
    * });
    * ```
    */
-  constructor(config: BridgeConfig) {
+  constructor(input: BridgeConfig | NetworkBridgeConfig) {
+    const config = resolveBridgeConfig(input);
     assertContractAddress(config.contractId, 'contractId');
     this.config = config;
     this.contract = new Contract(config.contractId);
@@ -579,7 +587,10 @@ export class OnboardingBridgeSDK {
   async commitFundAndWait(
     options: CommitFundOptions,
     sourceKeypair: Keypair,
+    waitOptions: WaitOptions = {},
   ): Promise<ConfirmedTransactionResult<{ commitmentId: bigint }>> {
+    const sdk = this.forWait(waitOptions);
+    if (sdk !== this) return sdk.commitFundAndWait(options, sourceKeypair);
     const result = await this.commitFund(options, sourceKeypair);
     return this.waitForContractReturnValue(result, 'commitFund', (returnValue) => ({
       commitmentId: this.decodeU64ReturnValue(returnValue),
@@ -836,7 +847,10 @@ export class OnboardingBridgeSDK {
   async fundCAddressTimelockedAndWait(
     options: FundCTimelockedOptions,
     sourceKeypair: Keypair,
+    waitOptions: WaitOptions = {},
   ): Promise<ConfirmedTransactionResult<{ timelockId: bigint }>> {
+    const sdk = this.forWait(waitOptions);
+    if (sdk !== this) return sdk.fundCAddressTimelockedAndWait(options, sourceKeypair);
     const result = await this.fundCAddressTimelocked(options, sourceKeypair);
     return this.waitForContractReturnValue(result, 'fundCAddressTimelocked', (returnValue) => ({
       timelockId: this.decodeU64ReturnValue(returnValue),
@@ -3071,7 +3085,10 @@ export class OnboardingBridgeSDK {
   async scheduleUpgradeAndWait(
     options: ScheduleUpgradeOptions,
     adminKeypair: Keypair,
+    waitOptions: WaitOptions = {},
   ): Promise<ConfirmedTransactionResult<{ executableAfterLedger: number }>> {
+    const sdk = this.forWait(waitOptions);
+    if (sdk !== this) return sdk.scheduleUpgradeAndWait(options, adminKeypair);
     const result = await this.scheduleUpgrade(options, adminKeypair);
     return this.waitForContractReturnValue(result, 'scheduleUpgrade', (returnValue) => ({
       executableAfterLedger: this.decodeU32ReturnValue(returnValue),
@@ -4973,6 +4990,46 @@ export class OnboardingBridgeSDK {
   }
 
   /**
+   * A view of this SDK whose every network and polling call is cancelled by
+   * `signal` (#1287). Calls made through it reject with an {@link AbortError}
+   * once the signal fires, including calls already in flight; retry backoff
+   * and confirmation polling timers are cleared.
+   *
+   * The view shares this instance's configuration; create one per operation
+   * (for example per mounted UI component).
+   *
+   * @example
+   * ```ts
+   * const controller = new AbortController();
+   * const pending = sdk.withSignal(controller.signal).queryTimelocked(id);
+   * controller.abort(); // pending rejects with AbortError
+   * ```
+   */
+  withSignal(signal: AbortSignal): OnboardingBridgeSDK {
+    return this.scoped({ signal });
+  }
+
+  /**
+   * Resolve `*AndWait` options to the instance that should run the call:
+   * `this` when there is nothing to apply (or this view already applies it).
+   */
+  private forWait(options: WaitOptions): OnboardingBridgeSDK {
+    const { signal, sponsor } = options ?? {};
+    throwIfAborted(signal);
+    if ((!signal || signal === this.abortSignal) && !sponsor) return this;
+    return this.scoped({ signal: signal ?? this.abortSignal, sponsor });
+  }
+
+  /** A view with its provider bound to `signal` and/or paying fees through `sponsor`. */
+  private scoped(options: WaitOptions): OnboardingBridgeSDK {
+    const { signal, sponsor } = options;
+    let provider = this.provider;
+    if (signal) provider = abortableProvider(rewrapRpcRetry(provider, { signal }), signal);
+    if (sponsor) provider = sponsoringProvider(provider, toSponsor(sponsor));
+    return scopedView(this, { provider, abortSignal: signal }, signal);
+  }
+
+  /**
    * Polls getTransaction until the transaction leaves NOT_FOUND. Gives up after
    * the transaction time bound (config.timeout) plus slack, since an expired or
    * dropped transaction will never be found.
@@ -4992,7 +5049,8 @@ export class OnboardingBridgeSDK {
 
     let response = await fetchOnce();
     for (let attempt = 0; response.status === 'NOT_FOUND' && attempt < maxAttempts; attempt++) {
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      // Cleared at once on abort, so a cancelled wait leaves no timer behind (#1287).
+      await abortableDelay(intervalMs, this.abortSignal);
       response = await fetchOnce();
     }
     if (response.status === 'NOT_FOUND') {

@@ -79,6 +79,11 @@ export interface RpcRetryOptions {
   jitter?: boolean;
   /** Retry logger. Default: no-op. */
   onRetry?: RetryLogger;
+  /**
+   * Cancels every call made through the wrapped provider (#1287): attempts
+   * in flight and backoff delays reject at once, and pending timers are cleared.
+   */
+  signal?: AbortSignal;
 }
 
 const noopLogger: RetryLogger = () => {};
@@ -138,6 +143,24 @@ function abortableSleep(
   return Promise.race([sleep(ms, signal), aborted]).finally(() => {
     signal.removeEventListener('abort', onAbort);
   });
+}
+
+/**
+ * Settle with `promise`, or reject with the signal's reason when it aborts,
+ * so an attempt in flight does not hold up a cancelled call (#1287).
+ */
+function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
+  let onAbort: () => void = () => {};
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(abortReason(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  promise.catch(() => {});
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener('abort', onAbort));
 }
 
 /** Node network error codes that indicate a transient, retryable failure. */
@@ -237,7 +260,7 @@ export async function withRetry<T>(
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) throw abortReason(signal);
     try {
-      return await fn();
+      return await (signal ? raceSignal(fn(), signal) : fn());
     } catch (error) {
       lastError = error;
       // An abort that landed while `fn` was in flight wins over its error:
@@ -314,6 +337,7 @@ function resolveViewOptions(o: RpcRetryOptions): RetryOptions {
     maxDelayMs: o.maxDelayMs ?? VIEW_RETRY_POLICY.maxDelayMs,
     jitter: o.jitter ?? VIEW_RETRY_POLICY.jitter,
     onRetry: o.onRetry,
+    signal: o.signal,
   };
 }
 
@@ -327,6 +351,7 @@ function resolveStateOptions(o: RpcRetryOptions): RetryOptions {
     maxDelayMs: o.maxDelayMs ?? STATE_CHANGING_RETRY_POLICY.maxDelayMs,
     jitter: o.jitter ?? STATE_CHANGING_RETRY_POLICY.jitter,
     onRetry: o.onRetry,
+    signal: o.signal,
   };
 }
 
@@ -348,6 +373,7 @@ export function withRpcRetry<T extends object>(
 
   return new Proxy(provider, {
     get(target, prop, receiver) {
+      if (prop === RPC_RETRY_SOURCE) return { provider: target, options };
       const value = Reflect.get(target, prop, receiver);
       if (typeof value !== 'function') return value;
 
@@ -364,4 +390,21 @@ export function withRpcRetry<T extends object>(
         withRetry(() => value.apply(target, args), policy);
     },
   });
+}
+
+/** Key under which a {@link withRpcRetry} proxy exposes what it wraps. @internal */
+const RPC_RETRY_SOURCE = Symbol('withRpcRetry.source');
+
+/**
+ * Re-wrap a {@link withRpcRetry} provider with different options, such as a
+ * per-call `signal` (#1287). A provider that is not a `withRpcRetry` proxy
+ * is returned unchanged.
+ * @internal
+ */
+export function rewrapRpcRetry<T extends object>(provider: T, overrides: RpcRetryOptions): T {
+  const source = (provider as Record<symbol, unknown>)[RPC_RETRY_SOURCE] as
+    | { provider: T; options: RpcRetryOptions }
+    | undefined;
+  if (!source) return provider;
+  return withRpcRetry(source.provider, { ...source.options, ...overrides });
 }
