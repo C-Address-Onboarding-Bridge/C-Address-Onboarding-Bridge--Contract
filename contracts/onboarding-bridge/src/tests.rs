@@ -163,6 +163,8 @@ fn test_v010_storage_fixture_migrates_and_remains_fundable() {
         env.storage().instance().set(&DataKey::Initialized, &true);
     });
     let bridge = create_bridge_client(&env, &bridge_id);
+    // The first state-changing call performs the lazy migration.
+    bridge.pause(&None);
     assert_eq!(bridge.query_admin(), admin);
     assert_eq!(bridge.query_fee_collector(), collector);
     assert_eq!(bridge.query_fee_bps(), 100u32);

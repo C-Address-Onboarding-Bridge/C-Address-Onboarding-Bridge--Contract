@@ -10,6 +10,44 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  contract-coverage:
+    name: Contract Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+          components: llvm-tools-preview
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Generate contract coverage
+        run: cargo llvm-cov --package onboarding-bridge --features testutils --lcov --output-path contract-coverage.lcov --html
+
+      - name: Add coverage summary
+        run: |
+          cargo llvm-cov report --package onboarding-bridge --features testutils | tee coverage-summary.txt
+          {
+            echo '### Contract coverage'
+            echo ''
+            echo '```text'
+            cat coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: onboarding-bridge-coverage
+          path: |
+            contract-coverage.lcov
+            target/llvm-cov/html
+
   lint:
     name: Format & Lint
     runs-on: ubuntu-latest
