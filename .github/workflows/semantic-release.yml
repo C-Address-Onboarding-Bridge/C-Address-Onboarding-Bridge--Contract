@@ -13,11 +13,31 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # Checked out with the default GITHUB_TOKEN credentials persisted
+      # (persist-credentials defaults to true) so semantic-release's git/tag
+      # push below has something to push with even before RELEASE_TOKEN is
+      # provisioned. GitHub does not start workflow runs for tag/push events
+      # authored by the default GITHUB_TOKEN (except workflow_dispatch /
+      # repository_dispatch), so as long as this step keeps using the
+      # default token, the `v*` tag pushed by @semantic-release/git can
+      # never trigger release.yml, and the `contract-v*` tag pushed by
+      # scripts/tag-contract-release.js can never trigger publish.yml.
+      #
+      # A repo admin needs to create a secret (e.g. RELEASE_TOKEN) holding a
+      # PAT or GitHub App installation token with `contents: write` on this
+      # repo, after which this step should check out with that token
+      # instead -- e.g.:
+      #   with: { fetch-depth: 0, persist-credentials: true, token: ${{ secrets.RELEASE_TOKEN }} }
+      # Until that secret exists, this workflow still runs semantic-release
+      # end to end (versioning, changelog, the release commit/tags, the
+      # GitHub Release), but release.yml/publish.yml will not auto-run for
+      # the tags it creates -- they'd need a manual `workflow_dispatch`, or
+      # re-pushing the tag once the secret is wired in.
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with: { fetch-depth: 0, token: "${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}" }
       - uses: actions/setup-node@v4
         with: { node-version: 20, cache: npm }
       - run: npm ci
       - run: npx semantic-release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
