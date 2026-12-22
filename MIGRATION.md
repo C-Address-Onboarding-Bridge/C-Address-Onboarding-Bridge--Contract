@@ -440,3 +440,11 @@ Example:
 - [TESTING.md](TESTING.md) — Testing guide
 - [README.md](README.md) — Architecture and features
 - [Soroban Documentation](https://developers.stellar.org/learn/soroban)
+
+## v0.1.0 storage fixture
+
+The migration regression test seeds the original `Admin`, `FeeCollector`,
+`FeeBps`, and `Initialized` instance entries and verifies that the current
+contract folds them into `BridgeConfig`, removes the legacy entries, and still
+serves queries. Keeping the fixture in the test makes removed or renamed
+`DataKey` variants fail at compile time.

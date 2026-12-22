@@ -1176,6 +1176,9 @@ fn read_asset_minimum_amount(env: &Env, asset: &Address) -> i128 {
 }
 
 fn check_initialized(env: &Env) -> Result<(), BridgeError> {
+    // Materialise the packed configuration when an instance was deployed by
+    // v0.1.0, which stored these fields as separate legacy entries.
+    migrate_legacy_config(env)?;
     if !read_initialized(env) {
         return Err(BridgeError::NotInitialized);
     }
