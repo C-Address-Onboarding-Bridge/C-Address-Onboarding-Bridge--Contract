@@ -199,6 +199,22 @@ export interface EventSubscriberConfig {
    * @default 100
    */
   limit?: number;
+  /**
+   * Allow plain HTTP RPC connections.
+   *
+   * Set to `true` for local development or Docker Compose environments that
+   * expose the Soroban RPC over plain HTTP. Never set in production.
+   *
+   * @example
+   * ```ts
+   * const sub = new EventSubscriber({
+   *   rpcUrl: 'http://localhost:8000/soroban/rpc',
+   *   allowHttp: true,
+   *   // ...
+   * });
+   * ```
+   */
+  allowHttp?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -255,7 +271,7 @@ export class EventSubscriber {
 
   constructor(config: EventSubscriberConfig) {
     this.contractId = config.contractId;
-    this.server = new rpc.Server(config.rpcUrl);
+    this.server = new rpc.Server(config.rpcUrl, { allowHttp: config.allowHttp });
     this.pollingIntervalMs = config.pollingIntervalMs ?? 5_000;
     this.limit = config.limit ?? 100;
     this.cursor = config.startLedger ?? 'now';

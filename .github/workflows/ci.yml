@@ -398,6 +398,9 @@ jobs:
       - name: Build SDK
         run: npm run build
 
+      - name: Browser bundle check (no Node built-ins)
+        run: npx esbuild src/index.ts --bundle --platform=browser --format=esm --outfile=/dev/null 2>&1 | tee /tmp/esbuild-browser.txt && echo "Browser bundle OK" || { cat /tmp/esbuild-browser.txt; exit 1; }
+
   # Type-check the example programs against the built SDK so API drift (e.g.
   # batchFundCAddresses returning TransactionResult[] instead of a single
   # TransactionResult) fails CI instead of shipping a broken example. See #851.

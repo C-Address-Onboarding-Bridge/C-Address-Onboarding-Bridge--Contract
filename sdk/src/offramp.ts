@@ -9,7 +9,6 @@
  * @module offramp
  */
 
-import { createHmac } from 'crypto';
 import {
   OffRampConfig,
   OffRampProvider,
@@ -42,12 +41,30 @@ import { assertAccountAddress, assertContractAddress } from './validate';
  * const signed = signUrl(unsignedUrl, process.env.MOONPAY_SECRET_KEY!);
  * ```
  */
-export function signUrl(url: string, secretKey: string): string {
+export async function signUrl(url: string, secretKey: string): Promise<string> {
   const queryIndex = url.indexOf('?');
   const query = queryIndex === -1 ? '' : url.slice(queryIndex + 1);
-  const signature = createHmac('sha256', secretKey).update(query).digest('base64');
+
+  // Use WebCrypto SubtleCrypto — available in browsers and Node.js ≥18.
+  // Accessing via globalThis.crypto keeps the import browser-safe (no Node
+  // built-in 'crypto' module reference in this bundle entry point).
+  const subtle = (globalThis as any).crypto.subtle as {
+    importKey: (...args: any[]) => Promise<any>;
+    sign: (...args: any[]) => Promise<ArrayBuffer>;
+  };
+  const enc = new TextEncoder();
+  const key = await subtle.importKey(
+    'raw',
+    enc.encode(secretKey),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const rawSig = await subtle.sign('HMAC', key, enc.encode(query));
+  // Base64-encode the raw HMAC bytes
+  const base64 = btoa(String.fromCharCode(...new Uint8Array(rawSig)));
   const separator = queryIndex === -1 ? '?' : '&';
-  return `${url}${separator}signature=${encodeURIComponent(signature)}`;
+  return `${url}${separator}signature=${encodeURIComponent(base64)}`;
 }
 
 /**

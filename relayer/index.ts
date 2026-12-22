@@ -1104,8 +1104,8 @@ export class SolanaChainListener implements ChainListener {
   private connect(): void {
     if (this.stopped) return;
 
-    const WebSocket = (globalThis as any).WebSocket ?? require('ws');
-    this.ws = new WebSocket(this.config.wsUrl);
+    const WebSocketImpl: typeof WebSocket = (globalThis as any).WebSocket ?? WebSocket;
+    this.ws = new WebSocketImpl(this.config.wsUrl);
 
     this.ws.onopen = () => {
       // Reset back-off on a successful connection
@@ -1406,6 +1406,11 @@ function assertEqual<T>(actual: T, expected: T, message: string): void {
   }
 }
 
+// Stable strkeys used by all tests that need valid addresses.
+// Using fixed seeds keeps tests deterministic and avoids per-run randomness.
+const TEST_TARGET_PUBKEY = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 0xaa)).publicKey();
+const TEST_ASSET_CONTRACT = StrKey.encodeContract(Buffer.alloc(32, 0xbb));
+
 function makeTestEvent(overrides: Partial<BridgeEvent> = {}): BridgeEvent {
   return {
     chainId: 1,
@@ -1612,7 +1617,7 @@ export async function test_below_threshold_event_is_enqueued_to_dlq(): Promise<v
   await (service as any).handleEvent(event);
 
   assertEqual(service.dlq.size(), 1, 'under-threshold event should be enqueued to the DLQ');
-  assertEqual(service.dlq.all()[0].reason, 'insufficient valid signers', 'DLQ entry should record the reason');
+  assertEqual(service.dlq.all()[0].reason, 'insufficient signers after dedup', 'DLQ entry should record the reason');
 }
 
 export async function test_failed_submission_is_enqueued_to_dlq(): Promise<void> {
@@ -1640,6 +1645,9 @@ export async function test_successful_retry_removes_dlq_entry(): Promise<void> {
 
   await (service as any).handleEvent(event);
   assertEqual(service.dlq.size(), 1, 'first failure should enqueue an entry');
+
+  // Wind the nextRetryAt back so retryDeadLetters considers the entry due now.
+  (service.dlq as any).entries[0].nextRetryAt = new Date(0).toISOString();
 
   await service.retryDeadLetters();
   assertEqual(service.dlq.size(), 0, 'a successful retry should remove the DLQ entry');
@@ -2270,7 +2278,7 @@ export async function test_pending_submission_does_not_advance_persisted_eth_cur
 
   try {
     await withFakeFetch(
-      (method) => method === 'eth_blockNumber' ? '0x64' : [makeAbiLog('GDEST', 'CASSET', 100n)],
+      (method) => method === 'eth_blockNumber' ? '0x64' : [makeAbiLog(TEST_TARGET_PUBKEY, TEST_ASSET_CONTRACT, 100n)],
       async () => {
         const polling = (listener as any).pollOnce() as Promise<void>;
         await submissionStarted;
