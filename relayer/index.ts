@@ -375,6 +375,31 @@ export class DeadLetterQueue {
   }
 }
 
+/**
+ * Snapshot of relayer readiness reported by GET /ready (issue #1309).
+ *
+ * `ready` is false — and the endpoint answers 503 — when the processed-ledger
+ * lag exceeds the configured threshold or any remote signer service cannot be
+ * reached. Never carries secrets: only counts, booleans and the lag number.
+ */
+export interface ReadinessStatus {
+  ready: boolean;
+  /** Highest ledger sequence the relayer has processed, or null if none yet. */
+  processed_ledger: number | null;
+  /** Latest ledger sequence reported by the Soroban RPC, or null if unknown. */
+  latest_ledger: number | null;
+  /** `latest_ledger - processed_ledger`, or null when either is unknown. */
+  ledger_lag: number | null;
+  /** Configured maximum tolerated lag before the node reports not-ready. */
+  max_ledger_lag: number;
+  /** Remote signer services that answered their health probe. */
+  signers_reachable: number;
+  /** Remote signer services configured on this node. */
+  signers_configured: number;
+  /** Machine-readable reasons the node is not ready (empty when ready). */
+  reasons: string[];
+}
+
 /** Snapshot of relayer liveness reported by GET /health. */
 export interface HealthStatus {
   status: 'ok' | 'degraded';
