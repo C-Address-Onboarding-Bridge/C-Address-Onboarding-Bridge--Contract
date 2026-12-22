@@ -29,6 +29,10 @@
       "types": "./dist/signers/mock.d.ts",
       "default": "./dist/signers/mock.js"
     },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
+    },
     "./dist/*": "./dist/*",
     "./package.json": "./package.json"
   },
@@ -39,6 +43,9 @@
     }
   },
   "files": ["dist"],
+  "bin": {
+    "cbridge": "dist/cli.js"
+  },
   "scripts": {
     "build": "tsc && tsc -p tsconfig.esm.json",
     "prepublishOnly": "npm run build",
