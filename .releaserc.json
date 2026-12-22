@@ -21,7 +21,7 @@
     [
       "@semantic-release/exec",
       {
-        "prepareCmd": "SEMANTIC_RELEASE_NEXT_VERSION=${nextRelease.version} node scripts/bump-contract-version.js",
+        "prepareCmd": "SEMANTIC_RELEASE_NEXT_VERSION=${nextRelease.version} node scripts/bump-contract-version.js && SEMANTIC_RELEASE_NEXT_VERSION=${nextRelease.version} node scripts/generate-sdk-changelog.js",
         "successCmd": "SEMANTIC_RELEASE_NEXT_VERSION=${nextRelease.version} node scripts/tag-contract-release.js"
       }
     ],
@@ -34,7 +34,8 @@
           "package.json",
           "package-lock.json",
           "sdk/package.json",
-          "sdk/package-lock.json"
+          "sdk/package-lock.json",
+          "sdk/CHANGELOG.md"
         ],
         "message": "chore(release): ${nextRelease.version}\n\n${nextRelease.notes}"
       }
