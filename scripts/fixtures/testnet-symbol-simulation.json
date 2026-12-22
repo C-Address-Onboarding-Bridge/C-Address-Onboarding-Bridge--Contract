@@ -1,0 +1,24 @@
+{
+  "provenance": {
+    "endpoint": "https://soroban-testnet.stellar.org",
+    "capturedAt": "2026-12-21T21:00:03.986Z",
+    "network": "testnet",
+    "contractId": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+    "method": "symbol",
+    "sdk": "13.0.0"
+  },
+  "response": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "transactionData": "AAAAAAAAAAEAAAAGAAAAAdeSi3LCcDzP6vfrn/TvTVBKVai5efybRQ6iyEK00c5hAAAAFAAAAAEAAAAAAAHGpgAAAAAAAAAAAAAAAAAAGAc=",
+      "events": [
+        "AAAAAQAAAAAAAAAAAAAAAgAAAAAAAAADAAAADwAAAAdmbl9jYWxsAAAAAA0AAAAg15KLcsJwPM/q9+uf9O9NUEpVqLl5/JtFDqLIQrTRzmEAAAAPAAAABnN5bWJvbAAAAAAAAQ==",
+        "AAAAAQAAAAAAAAAB15KLcsJwPM/q9+uf9O9NUEpVqLl5/JtFDqLIQrTRzmEAAAACAAAAAAAAAAIAAAAPAAAACWZuX3JldHVybgAAAAAAAA8AAAAGc3ltYm9sAAAAAAAOAAAABm5hdGl2ZQAA"
+      ],
+      "minResourceFee": "6151",
+      "results": [{ "auth": [], "xdr": "AAAADgAAAAZuYXRpdmUAAA==" }],
+      "latestLedger": 6372629
+    }
+  }
+}

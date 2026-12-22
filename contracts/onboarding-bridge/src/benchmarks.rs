@@ -1,6 +1,7 @@
 //! Gas/cost benchmarks for OnboardingBridge contract functions.
 //!
-//! Run with:
+//! Build the release WASM once, then run:
+//!   cargo build -p onboarding-bridge --release --target wasm32v1-none
 //!   cargo test -p onboarding-bridge --features testutils bench_ -- --nocapture
 //!
 //! Each benchmark resets the budget tracker before the measured call and
@@ -8,6 +9,16 @@
 //! and diff against stored baselines.
 //!
 //! Output columns: name, cpu_instructions, memory_bytes
+//!
+//! Issue #1164: benchmarks register the compiled contract WASM, not the
+//! native `OnboardingBridge` type. Soroban's test host meters guest WASM
+//! execution (instruction fetch/decode, linear-memory bounds checks, no
+//! native-code inlining or optimization across the host/guest boundary);
+//! calling native Rust functions directly skips all of that and under-counts
+//! real on-chain cost, particularly for anything CPU-heavy like the
+//! `ed25519-dalek` signature verification in `fund_c_address_crosschain` and
+//! `execute_meta_fund` — exactly the kind of cost these benchmarks exist to
+//! track. See `bridge_wasm_bytes` below.
 
 #![cfg(test)]
 extern crate std;
@@ -15,12 +26,45 @@ use std::{format, println};
 
 use crate::tests::swap_pool_contract::{SwapPool, SwapPoolClient};
 use crate::tests::{advance_ledger_sequence, advance_ledger_time};
-use crate::{OnboardingBridge, ReentrancyGuard};
+use crate::ReentrancyGuard;
 
 use ed25519_dalek::{Signer, SigningKey};
 use soroban_sdk::{
     contract, contractimpl, contracttype, testutils::Address as _, Address, Bytes, BytesN, Env, Vec,
 };
+
+/// Reads the release WASM build of this contract from the workspace
+/// `target/` directory. Benchmarks register this compiled artifact (instead
+/// of the native `OnboardingBridge` type) so the CPU/memory numbers they
+/// report reflect real metered guest-WASM execution cost rather than native
+/// Rust function-call cost (issue #1164).
+///
+/// The file is read at test run time, not with `include_bytes!`, so that a
+/// missing build fails with a clear message instead of a compile error that
+/// would block running any other test in this crate.
+fn bridge_wasm_bytes() -> std::vec::Vec<u8> {
+    let path = std::path::Path::new(std::env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/wasm32v1-none/release/onboarding_bridge.wasm");
+    std::fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "failed to read compiled contract wasm at {}: {err}. Build it first with: \
+             cargo build -p onboarding-bridge --release --target wasm32v1-none",
+            path.display(),
+        )
+    })
+}
+
+/// Registers the compiled contract WASM, lifting the budget first: WASM
+/// installation costs more than the default test budget allows (same
+/// precedent as `test_upgrade_admin_only_and_event` in `tests.rs`). Actual
+/// per-call measurement happens later via `measure`, which resets the budget
+/// of its own accord before each measured call, so lifting it here does not
+/// affect benchmark results.
+fn register_bridge_wasm(env: &Env) -> Address {
+    env.cost_estimate().budget().reset_unlimited();
+    let wasm = bridge_wasm_bytes();
+    env.register(wasm.as_slice(), ())
+}
 
 // ── Inline minimal token (mirrors the one in tests.rs) ────────────────────────
 
@@ -73,7 +117,7 @@ impl BenchToken {
 fn setup() -> (Env, Address, Address, Address, Address) {
     let env = Env::default();
     env.mock_all_auths();
-    let bridge_id = env.register(OnboardingBridge, ());
+    let bridge_id = register_bridge_wasm(&env);
     let token_id = env.register(BenchToken, ());
     let admin = Address::generate(&env);
     let fee_collector = Address::generate(&env);
@@ -190,7 +234,7 @@ fn bench_initialize_warm() {
     bridge.initialize(&admin, &fee_collector, &100u32, &None);
 
     // Register a second bridge instance and measure its initialize (host is warm).
-    let bridge2_id = env.register(OnboardingBridge, ());
+    let bridge2_id = register_bridge_wasm(&env);
     let bridge2 = crate::OnboardingBridgeClient::new(&env, &bridge2_id);
     let admin2 = Address::generate(&env);
     let fc2 = Address::generate(&env);
@@ -505,6 +549,12 @@ fn bench_fund_c_address_crosschain() {
     // Seed the dedicated reserve through the admin deposit path.
     mint(&env, &token_id, &admin, 10_000i128);
     bridge.fund_crosschain_reserve(&token_id, &10_000i128, &None);
+
+    // Issue #1165: fund_c_address_crosschain now rejects an asset with no
+    // configured per-event/daily cross-chain payout cap, so the benchmark
+    // must opt the asset in explicitly.
+    bridge.set_crosschain_max_per_event(&token_id, &10_000i128, &None);
+    bridge.set_crosschain_daily_limit(&token_id, &10_000i128, &None);
 
     let target = Address::generate(&env);
     let chain_id = 1u32;
