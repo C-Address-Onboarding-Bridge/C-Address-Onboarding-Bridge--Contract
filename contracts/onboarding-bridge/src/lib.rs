@@ -230,6 +230,9 @@ pub enum DataKey {
     Paused,
     Blocked(Address),
     Allowlisted(Address),
+    TimedAllowlisted(Address),
+    ReferrerRate(Address),
+    ReferralEarnings(Address, Address),
     AllowlistMode,
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
@@ -1317,6 +1320,9 @@ fn is_blocked(env: &Env, addr: &Address) -> bool {
 }
 
 fn is_allowlisted(env: &Env, addr: &Address) -> bool {
+    if let Some(expiry) = env.storage().persistent().get::<_, u64>(&DataKey::TimedAllowlisted(addr.clone())) {
+        return env.ledger().timestamp() < expiry;
+    }
     env.storage()
         .persistent()
         .get(&DataKey::Allowlisted(addr.clone()))
@@ -3898,6 +3904,32 @@ impl OnboardingBridge {
         Ok(read_referral_rate(&env))
     }
 
+    /// Set a partner's share of the fee, capped at 10,000 basis points.
+    pub fn register_referrer(env: Env, referrer: Address, bps: u32) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if bps > FEE_DENOMINATOR as u32 {
+            return Err(BridgeError::FeeTooHigh);
+        }
+        let key = DataKey::ReferrerRate(referrer.clone());
+        env.storage().persistent().set(&key, &bps);
+        extend_persistent_key(&env, &key, MAX_ALLOWED_TTL);
+        extend_instance_ttl(&env);
+        env.events().publish(("ReferrerRegistered", referrer), (admin, bps));
+        Ok(())
+    }
+
+    pub fn query_referral_earnings(env: Env, referrer: Address, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        let key = DataKey::ReferralEarnings(referrer, asset);
+        let value = env.storage().persistent().get(&key).unwrap_or(0);
+        if env.storage().persistent().has(&key) {
+            extend_persistent_key(&env, &key, MAX_ALLOWED_TTL);
+        }
+        Ok(value)
+    }
+
     /// Funds a C-address with an optional referrer that receives a share of the fee.
     ///
     /// Behaves identically to `fund_c_address` except that when `referrer` is
@@ -4013,10 +4045,20 @@ impl OnboardingBridge {
 
         let mut protocol_fee = fee;
         if let Some(ref referrer_addr) = referrer {
-            let referral_rate = read_referral_rate(&env);
+            let rate_key = DataKey::ReferrerRate(referrer_addr.clone());
+            let referral_rate = env.storage().persistent().get(&rate_key)
+                .unwrap_or_else(|| read_referral_rate(&env));
+            if env.storage().persistent().has(&rate_key) {
+                extend_persistent_key(&env, &rate_key, MAX_ALLOWED_TTL);
+            }
             let referral_fee = calculate_fee(fee, referral_rate)?;
             if referral_fee > 0 {
                 token_client.transfer(&contract_addr, referrer_addr, &referral_fee);
+                let earnings_key = DataKey::ReferralEarnings(referrer_addr.clone(), asset.clone());
+                let previous = env.storage().persistent().get(&earnings_key).unwrap_or(0i128);
+                let total = safe_math::safe_add(previous, referral_fee)?;
+                env.storage().persistent().set(&earnings_key, &total);
+                extend_persistent_key(&env, &earnings_key, MAX_ALLOWED_TTL);
                 protocol_fee = safe_math::safe_sub(fee, referral_fee)?;
                 env.events().publish(
                     ("ReferralPaid", source.clone(), referrer_addr.clone()),
@@ -4879,6 +4921,13 @@ impl OnboardingBridge {
         address: Address,
         nonce: Option<u64>,
     ) -> Result<(), BridgeError> {
+        Self::add_to_blocklist_with_reason(env, address, 0, nonce)
+    }
+
+    /// Reason 0 is unspecified; see the README for the public code table.
+    pub fn add_to_blocklist_with_reason(
+        env: Env, address: Address, reason: u32, nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
         check_initialized(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
@@ -4887,7 +4936,7 @@ impl OnboardingBridge {
             .persistent()
             .set(&DataKey::Blocked(address.clone()), &true);
         env.events()
-            .publish(("AddressBlocklisted", address), (admin,));
+            .publish(("AddressBlocklisted", address), (admin, reason));
         extend_instance_ttl(&env);
         Ok(())
     }
@@ -4951,13 +5000,32 @@ impl OnboardingBridge {
         address: Address,
         nonce: Option<u64>,
     ) -> Result<(), BridgeError> {
+        Self::add_to_allowlist_with_expiry(env, address, None, nonce)
+    }
+
+    /// Expiry is exclusive: access is denied at exactly this timestamp.
+    /// The legacy entrypoint continues to create non-expiring entries.
+    pub fn add_to_allowlist_with_expiry(
+        env: Env, address: Address, expiry: Option<u64>, nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
         check_initialized(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
         consume_nonce(&env, &admin, nonce)?;
-        env.storage()
-            .persistent()
-            .set(&DataKey::Allowlisted(address.clone()), &true);
+        let legacy_key = DataKey::Allowlisted(address.clone());
+        let timed_key = DataKey::TimedAllowlisted(address.clone());
+        if let Some(timestamp) = expiry {
+            if timestamp <= env.ledger().timestamp() {
+                return Err(BridgeError::InvalidReleaseTime);
+            }
+            env.storage().persistent().remove(&legacy_key);
+            env.storage().persistent().set(&timed_key, &timestamp);
+            extend_persistent_key(&env, &timed_key, MAX_ALLOWED_TTL);
+        } else {
+            env.storage().persistent().remove(&timed_key);
+            env.storage().persistent().set(&legacy_key, &true);
+            extend_persistent_key(&env, &legacy_key, MAX_ALLOWED_TTL);
+        }
         env.events()
             .publish(("AddressAllowlisted", address), (admin,));
         extend_instance_ttl(&env);
@@ -4995,6 +5063,7 @@ impl OnboardingBridge {
         env.storage()
             .persistent()
             .remove(&DataKey::Allowlisted(address.clone()));
+        env.storage().persistent().remove(&DataKey::TimedAllowlisted(address.clone()));
         env.events()
             .publish(("AddressUnallowlisted", address), (admin,));
         extend_instance_ttl(&env);
