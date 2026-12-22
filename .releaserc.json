@@ -11,12 +11,26 @@
         "changelogTitle": "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html)."
       }
     ],
-    ["@semantic-release/npm", { "pkgRoot": "sdk" }],
+    [
+      "@semantic-release/npm",
+      {
+        "pkgRoot": "sdk",
+        "npmPublish": false
+      }
+    ],
+    [
+      "@semantic-release/exec",
+      {
+        "prepareCmd": "SEMANTIC_RELEASE_NEXT_VERSION=${nextRelease.version} node scripts/bump-contract-version.js",
+        "successCmd": "SEMANTIC_RELEASE_NEXT_VERSION=${nextRelease.version} node scripts/tag-contract-release.js"
+      }
+    ],
     [
       "@semantic-release/git",
       {
         "assets": [
           "CHANGELOG.md",
+          "Cargo.toml",
           "package.json",
           "package-lock.json",
           "sdk/package.json",

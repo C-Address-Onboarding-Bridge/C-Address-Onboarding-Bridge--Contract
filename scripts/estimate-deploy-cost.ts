@@ -205,8 +205,18 @@ function printEstimate(estimate: CostEstimate): void {
   console.log('\nℹ️  Use Soroban transaction simulation and current network rent configuration for budget estimates.\n');
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.includes('--calls')) {
+    const filename = args[args.indexOf('--calls') + 1];
+    if (!filename || filename.startsWith('--')) throw new Error('--calls requires a JSON configuration file');
+    const { estimateCalls } = await import('./estimate-call-cost');
+    const report = await estimateCalls(JSON.parse(fs.readFileSync(filename, 'utf8')));
+    if (args.includes('--json')) console.log(JSON.stringify(report, null, 2));
+    else console.table(report);
+    if (report.some(row => row.error)) process.exitCode = 1;
+    return;
+  }
   let wasmPath: string | null = null;
   let network = 'mainnet';
   let outputJson = false;
@@ -222,6 +232,7 @@ Options:
   <wasm-file>        Path to the compiled WASM contract binary
   --network <name>   Network: mainnet (default), testnet, or sandbox
   --json            Output results as JSON instead of formatted text
+  --calls <file>    Simulate calls described by JSON config (no WASM needed)
   --help, -h         Show this help message
 
 Examples:
@@ -271,4 +282,7 @@ Examples:
   }
 }
 
-if (require.main === module) main();
+if (require.main === module) main().catch(error => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exitCode = 1;
+});

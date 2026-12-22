@@ -421,7 +421,6 @@ describe("OnboardingBridgeSDK", () => {
           source: MOCK_ADDRESS,
           target: MOCK_ASSET,
           asset: MOCK_ASSET,
-          amount: "1000",
           amountHash: "ab".repeat(32),
           deadline: 123456,
         },
@@ -452,7 +451,6 @@ describe("OnboardingBridgeSDK", () => {
           source: MOCK_ADDRESS,
           target: MOCK_ASSET,
           asset: MOCK_ASSET,
-          amount: "1000",
           amountHash: "ab".repeat(32),
           deadline: 123456,
         },
@@ -1158,6 +1156,7 @@ describe("OnboardingBridgeSDK", () => {
       const result = await sdk.executeMetaFund(
         {
           params: {
+            networkId: "11".repeat(32),
             source: MOCK_ADDRESS,
             target: MOCK_ASSET,
             asset: MOCK_ASSET,
@@ -1711,7 +1710,7 @@ describe("OnboardingBridgeSDK", () => {
       await sdk.getFeeBalance(MOCK_ASSET);
       await sdk.getContractBalance(MOCK_ASSET);
       await sdk.getAllBalances([MOCK_ASSET, MOCK_ASSET]);
-      await sdk.queryCurrentTier(MOCK_ADDRESS);
+      await sdk.queryCurrentTier(MOCK_ADDRESS, MOCK_ASSET);
       await sdk.isBlocked(MOCK_ADDRESS);
       await sdk.isAllowlisted(MOCK_ASSET);
 
@@ -1721,10 +1720,12 @@ describe("OnboardingBridgeSDK", () => {
       expect(Address).toHaveBeenNthCalledWith(4, MOCK_ASSET);
       expect(Address).toHaveBeenNthCalledWith(5, MOCK_ASSET);
       expect(Address).toHaveBeenNthCalledWith(6, MOCK_ASSET);
+      // queryCurrentTier(source, asset) wraps both arguments (#785).
       expect(Address).toHaveBeenNthCalledWith(7, MOCK_ADDRESS);
-      expect(Address).toHaveBeenNthCalledWith(8, MOCK_ADDRESS);
-      expect(Address).toHaveBeenNthCalledWith(9, MOCK_ASSET);
-      expect(Address).toHaveBeenCalledTimes(9);
+      expect(Address).toHaveBeenNthCalledWith(8, MOCK_ASSET);
+      expect(Address).toHaveBeenNthCalledWith(9, MOCK_ADDRESS);
+      expect(Address).toHaveBeenNthCalledWith(10, MOCK_ASSET);
+      expect(Address).toHaveBeenCalledTimes(10);
     });
   });
 
@@ -1839,6 +1840,53 @@ describe("OnboardingBridgeSDK", () => {
       );
       expect(mockProvider.getAccount).not.toHaveBeenCalled();
     });
+
+    it("includes a status-derived error when sendTransaction returns a non-PENDING status with no message (issue #1155)", async () => {
+      mockProvider.sendTransaction.mockResolvedValue({
+        hash: "err",
+        status: "ERROR",
+      });
+
+      const result = await sdk.fundCrosschain(
+        {
+          chainId: 1,
+          txHash: "ab".repeat(32),
+          target: MOCK_ADDRESS,
+          asset: MOCK_ASSET,
+          amount: "1000",
+          sigs: [MOCK_SIG],
+        },
+        mockKeypair,
+      );
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toBe("sendTransaction returned ERROR");
+    });
+  });
+
+  describe("confirmTransaction", () => {
+    it("returns success once the transaction is confirmed on chain (issue #1153)", async () => {
+      mockProvider.getTransaction.mockResolvedValue({ status: "SUCCESS" });
+
+      const result = await sdk.confirmTransaction("mock_tx_hash");
+
+      expect(result).toEqual({ hash: "mock_tx_hash", status: "success" });
+      expect(mockProvider.getTransaction).toHaveBeenCalledWith("mock_tx_hash");
+    });
+
+    it("returns failed when the transaction applied but failed on chain", async () => {
+      mockProvider.getTransaction.mockResolvedValue({ status: "FAILED" });
+
+      const result = await sdk.confirmTransaction("mock_tx_hash");
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/failed on chain/);
+    });
+
+    // Note: NOT_FOUND is deliberately not covered here — `pollTransaction`
+    // retries it in a real (non-fake-timer) setTimeout loop for up to
+    // `config.timeout + 10` seconds, and this file has no established fake-
+    // timer convention to exercise that path quickly without a slow test.
   });
 
   describe("addRelayer", () => {
