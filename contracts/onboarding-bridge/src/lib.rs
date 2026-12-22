@@ -601,6 +601,18 @@ pub struct PendingTransfer {
     pub expires_after_ledger: u32,
 }
 
+/// Snapshot of the bridge roles and pending role handoffs.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoleSummary {
+    pub admin: Address,
+    pub fee_collector: Address,
+    pub pending_admin: Option<PendingTransfer>,
+    pub pending_fee_collector: Option<PendingTransfer>,
+    pub relayer_count: u32,
+    pub relayer_threshold: u32,
+}
+
 /// A pending commit-reveal entry created by `commit_fund`.
 ///
 /// The `amount_hash` is a domain-separated hash of the commitment parties,
@@ -2903,6 +2915,67 @@ impl OnboardingBridge {
     // Fee configuration
     // -----------------------------------------------------------------------
 
+    /// Applies supported admin configuration changes atomically with one nonce.
+    /// All operations are validated before any state is written; each change
+    /// emits the same event as its standalone setter.
+    pub fn admin_batch(
+        env: Env,
+        operations: Vec<AdminBatchOp>,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if operations.len() > MAX_BATCH_SIZE {
+            return Err(BridgeError::BatchTooLarge);
+        }
+        for operation in operations.iter() {
+            match operation {
+                AdminBatchOp::SetFeeBps(value) if value > MAX_FEE_BPS => {
+                    return Err(BridgeError::FeeTooHigh)
+                }
+                AdminBatchOp::SetMaxWithdrawPerTx(value)
+                | AdminBatchOp::SetMaxWithdrawPerWindow(value)
+                | AdminBatchOp::SetMinimumAmount(value)
+                    if value < 0 => return Err(BridgeError::InvalidAmount),
+                _ => {}
+            }
+        }
+        consume_nonce(&env, &admin, nonce)?;
+        for operation in operations.iter() {
+            match operation {
+                AdminBatchOp::SetFeeBps(value) => {
+                    let old = read_fee_bps(&env);
+                    save_fee_bps(&env, &value);
+                    env.events().publish(("FeeBpsChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetMaxWithdrawPerTx(value) => {
+                    let old = read_max_withdraw_per_tx(&env);
+                    save_max_withdraw_per_tx(&env, value);
+                    env.events().publish(("MaxWithdrawPerTxChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetMaxWithdrawPerWindow(value) => {
+                    let old = read_max_withdraw_per_window(&env);
+                    save_max_withdraw_per_window(&env, value);
+                    env.events().publish(("MaxWithdrawPerWindowChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetMinimumAmount(value) => {
+                    let old = read_minimum_amount(&env);
+                    save_minimum_amount(&env, &value);
+                    env.events().publish(("MinimumAmountChanged", old, value), (admin.clone(),));
+                }
+                AdminBatchOp::SetAllowlistMode(value) => {
+                    let old = allowlist_mode(&env);
+                    set_allowlist_mode_flag(&env, value);
+                    env.events().publish(("AllowlistModeChanged", old, value), (admin.clone(),));
+                }
+            }
+        }
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
     /// Updates the global fee rate in basis points.
     ///
     /// The new rate applies to all subsequent `fund_c_address` and
@@ -4154,6 +4227,20 @@ impl OnboardingBridge {
         Ok(read_admin(&env))
     }
 
+    /// Returns the current roles and pending role handoffs in one read-only
+    /// snapshot, using the same values as the individual role queries.
+    pub fn query_role_summary(env: Env) -> Result<RoleSummary, BridgeError> {
+        check_initialized(&env)?;
+        Ok(RoleSummary {
+            admin: read_admin(&env),
+            fee_collector: read_fee_collector(&env),
+            pending_admin: read_pending_admin(&env),
+            pending_fee_collector: read_pending_fee_collector(&env),
+            relayer_count: relayer_count(&env),
+            relayer_threshold: relayer_threshold(&env),
+        })
+    }
+
     /// Returns the token balance of `c_address` for `asset`.
     ///
     /// This is a pure read-through to the token contract; it does not require
@@ -4250,6 +4337,12 @@ impl OnboardingBridge {
     ///
     /// * `caller` (`Address`) — The address whose nonce is queried.
     pub fn query_nonce(env: Env, caller: Address) -> u64 {
+        read_nonce(&env, &caller)
+    }
+
+    /// Returns the exact sequential nonce accepted by the next signed call
+    /// from `caller`. Meta-transaction nonces are independent and unordered.
+    pub fn query_next_nonce(env: Env, caller: Address) -> u64 {
         read_nonce(&env, &caller)
     }
 

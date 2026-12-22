@@ -1566,9 +1566,9 @@ export class OnboardingBridgeSDK {
   }
 
   /**
-   * Get the current sequential nonce for `address`.
+   * Get the next sequential nonce for `address`.
    *
-   * The returned value is the next nonce that must be passed to succeed when
+   * The returned value is the exact nonce that must be passed to succeed when
    * the caller opts into nonce checking. Addresses that never used a nonce
    * return `0`.
    *
@@ -1582,15 +1582,15 @@ export class OnboardingBridgeSDK {
     const result = await withRpcHook(
       this.hooks,
       'simulateTransaction',
-      { contractMethod: 'query_nonce' },
+      { contractMethod: 'query_next_nonce' },
       () =>
         this.provider.simulateTransaction(
-          this.buildSimulationTx('query_nonce', [new Address(address)]),
+          this.buildSimulationTx('query_next_nonce', [new Address(address)]),
         ),
     );
 
     if ('error' in result && result.error) {
-      throw new Error(`Failed to get nonce: ${result.error}`);
+      throw new Error(`Failed to get next nonce: ${result.error}`);
     }
 
     const scVal = (result as any).results?.[0]?.retval;
