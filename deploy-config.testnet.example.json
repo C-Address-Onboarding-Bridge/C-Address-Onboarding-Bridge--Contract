@@ -7,14 +7,5 @@
   "adminPublicKey": "G...YOUR_ADMIN_PUBLIC_KEY",
   "feeCollectorPublicKey": "G...YOUR_FEE_COLLECTOR_PUBLIC_KEY",
   "feeBps": 50,
-  "assets": ["C...WHITELISTED_ASSET"],
-  "relayers": ["G...RELAYER_PUBLIC_KEY"],
-  "limits": {
-    "minimumAmount": "0",
-    "maxWithdrawPerTx": "0",
-    "maxWithdrawPerWindow": "0",
-    "relayerThreshold": 1,
-    "assetMinimumAmounts": { "C...WHITELISTED_ASSET": "0" }
-  },
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }

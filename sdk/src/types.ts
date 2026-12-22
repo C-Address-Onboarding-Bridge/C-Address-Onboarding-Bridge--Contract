@@ -10,7 +10,7 @@
 
 import type { RpcRetryOptions } from './retry';
 import type { ObservabilityHooks } from './observability';
-import type { Keypair } from '@stellar/stellar-sdk';
+import type { Keypair, rpc } from '@stellar/stellar-sdk';
 
 // ---------------------------------------------------------------------------
 // SDK configuration
@@ -128,6 +128,34 @@ export interface BridgeConfig {
    * configured with a different reserve.
    */
   baseReserveStroops?: number | string;
+
+  /**
+   * Allow plain HTTP RPC connections.
+   *
+   * `@stellar/stellar-sdk` refuses `http://` URLs by default. Set this to
+   * `true` for local development or Docker Compose environments that expose
+   * the RPC over plain HTTP (e.g. `http://localhost:8000/soroban/rpc`).
+   *
+   * **Never set this in production** — always use HTTPS for public endpoints.
+   *
+   * @example
+   * ```ts
+   * const sdk = new OnboardingBridgeSDK({
+   *   rpcUrl: 'http://localhost:8000/soroban/rpc',
+   *   allowHttp: true,
+   *   // ...
+   * });
+   * ```
+   */
+  allowHttp?: boolean;
+
+  /**
+   * Additional options forwarded verbatim to the underlying `rpc.Server`
+   * constructor. Use this for advanced RPC configuration (custom fetch,
+   * headers, etc.). `allowHttp` takes precedence over `rpcOptions.allowHttp`
+   * when both are set.
+   */
+  rpcOptions?: rpc.Server.Options;
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +488,18 @@ export interface PendingUpgrade {
   expiresAfterLedger: number;
 }
 
+/**
+ * A pending two-phase role handover (`propose_new_admin` /
+ * `propose_new_fee_collector`) that has not been accepted or cleared yet.
+ */
+export interface PendingTransfer {
+  /** Proposed successor's G-address. */
+  address: string;
+
+  /** Ledger sequence after which the proposal can no longer be accepted. */
+  expiresAfterLedger: number;
+}
+
 export interface MetaFundParams {
   /**
    * 32-byte hex-encoded SHA-256 hash of the Stellar network passphrase.
@@ -766,6 +806,21 @@ export interface TransactionResult {
    * Absent when the transaction is pending or successful.
    */
   error?: string;
+
+  /**
+   * Numeric `BridgeError` discriminant (see `errors.ts`'s `BridgeErrorCode`
+   * and `contracts/onboarding-bridge/src/lib.rs`), parsed from `error` via
+   * `parseContractError`. Present only when `error` contained a recognizable
+   * `Error(Contract, #N)` code; absent for pre-submission validation errors,
+   * network errors, or error codes the SDK doesn't recognize.
+   */
+  errorCode?: number;
+
+  /**
+   * Name of the `BridgeError` variant corresponding to {@link errorCode}
+   * (e.g. `'SlippageExceeded'`). Present exactly when `errorCode` is.
+   */
+  errorName?: string;
 }
 
 /**
