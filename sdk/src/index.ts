@@ -83,6 +83,7 @@ export { InMemoryCache } from './cache';
 export type { ICacheProvider, InMemoryCacheOptions } from './cache';
 export { toScVals, buildSimulationTx } from './encoding';
 export type { TypedArg } from './encoding';
+export { BridgeErrorCode, parseContractError } from './errors';
 export {
   withRetry,
   withRpcRetry,

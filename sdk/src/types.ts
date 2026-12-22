@@ -806,6 +806,21 @@ export interface TransactionResult {
    * Absent when the transaction is pending or successful.
    */
   error?: string;
+
+  /**
+   * Numeric `BridgeError` discriminant (see `errors.ts`'s `BridgeErrorCode`
+   * and `contracts/onboarding-bridge/src/lib.rs`), parsed from `error` via
+   * `parseContractError`. Present only when `error` contained a recognizable
+   * `Error(Contract, #N)` code; absent for pre-submission validation errors,
+   * network errors, or error codes the SDK doesn't recognize.
+   */
+  errorCode?: number;
+
+  /**
+   * Name of the `BridgeError` variant corresponding to {@link errorCode}
+   * (e.g. `'SlippageExceeded'`). Present exactly when `errorCode` is.
+   */
+  errorName?: string;
 }
 
 /**

@@ -187,6 +187,16 @@ export class OffRampIntegration {
    */
   getOffRampUrl(params: OffRampUrlParams): string {
     assertAccountAddress(params.gAddress, 'gAddress');
+    // Same validation compareProviders() applies to its amount argument.
+    if (
+      typeof params.amount !== 'string' ||
+      !/^\d+(\.\d+)?$/.test(params.amount) ||
+      parseFloat(params.amount) <= 0
+    ) {
+      throw new Error(
+        'amount must be a well-formed positive numeric string, got: ' + JSON.stringify(params.amount),
+      );
+    }
     switch (params.provider) {
       case 'moonpay':
         return this.getMoonpayOffRampUrl(params);
@@ -390,6 +400,10 @@ export class OffRampIntegration {
     const url = new URL(baseUrl);
     url.searchParams.set('apiKey', this.config.moonpayApiKey || '');
     url.searchParams.set('cryptoCurrencyCode', params.asset);
+    // MoonPay's sell widget takes the crypto amount to sell as
+    // baseCurrencyAmount (unlike its buy widget, where baseCurrencyAmount is
+    // the fiat amount) — see issue #1170.
+    url.searchParams.set('baseCurrencyAmount', params.amount);
     url.searchParams.set('baseCurrencyCode', params.fiatCurrency);
     url.searchParams.set('walletAddress', params.gAddress);
     url.searchParams.set('refundWalletAddress', params.gAddress);
@@ -440,6 +454,9 @@ export class OffRampIntegration {
     const url = new URL(baseUrl);
     url.searchParams.set('apiKey', this.config.transakApiKey || '');
     url.searchParams.set('defaultCryptoCurrency', params.asset);
+    // Transak's sell flow takes the crypto amount as defaultCryptoAmount,
+    // mirroring defaultFiatAmount on the buy side — see issue #1170.
+    url.searchParams.set('defaultCryptoAmount', params.amount);
     url.searchParams.set('walletAddress', params.gAddress);
     url.searchParams.set('fiatCurrency', params.fiatCurrency);
     url.searchParams.set('network', 'stellar');
@@ -489,6 +506,9 @@ export class OffRampIntegration {
     url.searchParams.set('userAddress', params.gAddress);
     url.searchParams.set('assetCode', `${params.asset}_stellar`);
     url.searchParams.set('fiatCurrency', params.fiatCurrency);
+    // Ramp's sell widget takes the crypto amount to sell as swapAmount —
+    // see issue #1170.
+    url.searchParams.set('swapAmount', params.amount);
     if (this.config.rampApiKey) {
       url.searchParams.set('hostApiKey', this.config.rampApiKey);
     }
@@ -520,6 +540,9 @@ export class OffRampIntegration {
     url.searchParams.set('blockchain', 'stellar');
     url.searchParams.set('cryptoCurrency', params.asset);
     url.searchParams.set('fiatType', params.fiatCurrency);
+    // Banxa's sell flow takes the crypto amount as coinAmount, mirroring
+    // fiatAmount on the buy side — see issue #1170.
+    url.searchParams.set('coinAmount', params.amount);
     url.searchParams.set('isSellMode', 'true');
     if (this.config.banxaApiKey) {
       url.searchParams.set('apiKey', this.config.banxaApiKey);

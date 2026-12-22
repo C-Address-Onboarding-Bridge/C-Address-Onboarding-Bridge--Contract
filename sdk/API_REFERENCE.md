@@ -1778,10 +1778,10 @@ useEffect(() => {
 
 ### Common Error Scenarios & Solutions
 
-#### 1. `SlippageExceeded` Reverts
-- **Scenario**: A swap-and-bridge transaction using `fundCAddressWithSwap` fails on-chain.
+#### 1. `SlippageExceeded` Reverts (`BridgeErrorCode.SlippageExceeded`, contract error code 35)
+- **Scenario**: A swap-and-bridge transaction using `fundCAddressWithSwap` fails on-chain. The SDK result's `errorName` is `'SlippageExceeded'` and `errorCode` is `35` (see `BridgeErrorCode` / `parseContractError` in `errors.ts`).
 - **Cause**: The price of the asset fluctuated on the DEX, causing the post-fee output of the swap to drop below `minTargetAmount`.
-- **Solution**: Increase the `minTargetAmount` tolerance slightly (higher slippage allowance) or execute the swap in a less volatile window.
+- **Solution**: *Lower* the `minTargetAmount` tolerance slightly (i.e. allow more slippage — a lower `minTargetAmount` is easier for the swap's actual output to clear) or execute the swap in a less volatile window.
 
 #### 2. `Invalid account address` / `Invalid contract address`
 - **Scenario**: The SDK throws a validation error before submitting a transaction.

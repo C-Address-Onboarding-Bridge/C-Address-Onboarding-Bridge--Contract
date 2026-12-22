@@ -120,6 +120,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('https://sell.moonpay.com');
       expect(url).toContain('apiKey=mp_key');
       expect(url).toContain('cryptoCurrencyCode=XLM');
+      expect(url).toContain('baseCurrencyAmount=500');
       expect(url).toContain('baseCurrencyCode=USD');
       expect(url).toContain('walletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
       expect(url).toContain('refundWalletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
@@ -183,6 +184,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('https://global.transak.com');
       expect(url).toContain('isSellMode=true');
       expect(url).toContain('defaultCryptoCurrency=XLM');
+      expect(url).toContain('defaultCryptoAmount=300');
       expect(url).toContain('walletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
     });
 
@@ -243,6 +245,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('https://sell.ramp.network');
       expect(url).toContain('userAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
       expect(url).toContain('assetCode=XLM_stellar');
+      expect(url).toContain('swapAmount=1000');
     });
 
     it('works without api key', () => {
@@ -297,6 +300,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('isSellMode=true');
       expect(url).toContain('walletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
       expect(url).toContain('cryptoCurrency=USDC');
+      expect(url).toContain('coinAmount=2000');
     });
   });
 
