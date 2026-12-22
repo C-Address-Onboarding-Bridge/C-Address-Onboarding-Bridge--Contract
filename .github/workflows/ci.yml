@@ -96,14 +96,15 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
-          targets: wasm32-unknown-unknown,wasm32v1-none
+          # Issue #1161: wasm32-unknown-unknown is not a valid Soroban
+          # deployment target -- with Rust 1.82+ it enables reference-types
+          # and multi-value WASM features the Soroban VM does not support
+          # (soroban-sdk's own build.rs says so). wasm32v1-none below is the
+          # only target this job (and the rest of the pipeline) builds for.
+          targets: wasm32v1-none
 
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
-
-      # Build the legacy WASM artifact used by the hash check and upload step.
-      - name: Build WASM (wasm32-unknown-unknown)
-        run: cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
 
       # Fast fail on type errors (including the test target) before paying for
       # a full release build. A red main here is exactly what this job exists
@@ -282,11 +283,16 @@ jobs:
           name: bench-results
           path: bench_results.txt
 
+      # Issue #1161: upload the canonical wasm32v1-none artifact (the one
+      # wasm_hash.txt/registry/releases.json actually describe), not the
+      # wasm32-unknown-unknown build -- uploading the wrong target made this
+      # "downloadable contract" artifact one that could never match any
+      # verified release.
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v4
         with:
           name: onboarding-bridge-wasm
-          path: target/wasm32-unknown-unknown/release/*.wasm
+          path: target/wasm32v1-none/release/*.wasm
 
   contract-compatibility:
     name: Contract Compatibility (Soroban SDK ${{ matrix.soroban-sdk-version }}.x)
