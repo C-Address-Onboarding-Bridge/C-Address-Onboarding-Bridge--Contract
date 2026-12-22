@@ -229,6 +229,8 @@ pub enum DataKey {
     Blocked(Address),
     Allowlisted(Address),
     AllowlistMode,
+    TierRewardMultipliers,
+    ReserveLowWatermark(Address),
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
     AssetFeeCap(Address),
@@ -1883,7 +1885,8 @@ fn read_loyalty_min_qualifying_amount(env: &Env) -> i128 {
 /// contract's loyalty-token reserve is insufficient.
 ///
 /// The reward is proportional to the amount actually bridged (issue #1080):
-/// `bridged_amount * reward_bps / 10_000`, where `bridged_amount` is the net
+/// `floor(floor(bridged_amount * reward_bps / 10_000) * multiplier_bps / 10_000)`.
+/// An unset multiplier is 10_000 (1x). `bridged_amount` is the net
 /// amount delivered to the target. Self-funding (`source == target`) never
 /// earns a reward, and amounts below the configured minimum qualifying amount
 /// are not rewarded, so 1-stroop self-funding loops cannot farm the reserve.
@@ -1898,15 +1901,19 @@ fn read_loyalty_min_qualifying_amount(env: &Env) -> i128 {
 /// rejects the transfer (e.g. a failing or panicking token implementation), the
 /// error is swallowed and a `LoyaltyMintFailed` event is emitted, so the
 /// surrounding funding call still succeeds.
-fn mint_loyalty_tokens(env: &Env, recipient: &Address, bridged_amount: i128) {
+fn mint_loyalty_tokens(env: &Env, recipient: &Address, asset: &Address, bridged_amount: i128) {
     if let Some(loyalty_token) = read_loyalty_token(env) {
         let reward_bps = read_loyalty_reward_bps(env);
         if reward_bps == 0 || bridged_amount < read_loyalty_min_qualifying_amount(env) {
             return;
         }
-        let amount = match calculate_fee(bridged_amount, reward_bps) {
+        let base_amount = match calculate_fee(bridged_amount, reward_bps) {
             Ok(amount) => amount,
             Err(_) => return,
+        };
+        let amount = match base_amount.checked_mul(loyalty_multiplier(env, recipient, asset) as i128) {
+            Some(value) => value / FEE_DENOMINATOR,
+            None => return,
         };
         if amount > 0 {
             let token_client = token::Client::new(env, &loyalty_token);
@@ -1929,8 +1936,23 @@ fn mint_loyalty_tokens(env: &Env, recipient: &Address, bridged_amount: i128) {
 }
 
 // ---------------------------------------------------------------------------
-// Commit-reveal helpers (issue #30)
+// Loyalty tier selection
 // ---------------------------------------------------------------------------
+
+fn loyalty_multiplier(env: &Env, recipient: &Address, asset: &Address) -> u32 {
+    let multipliers: Vec<u32> = env.storage().instance().get(&DataKey::TierRewardMultipliers)
+        .unwrap_or_else(|| Vec::new(env));
+    if let Some(tiers) = read_fee_tiers(env) {
+        let volume = read_source_bridged_volume(env, recipient, asset);
+        for i in 0..tiers.len() {
+            let tier = tiers.get(i).unwrap();
+            if volume >= tier.min_volume && volume <= tier.max_volume {
+                return multipliers.get(i).unwrap_or(10_000);
+            }
+        }
+    }
+    10_000
+}
 
 fn next_commitment_id(env: &Env) -> u64 {
     let id: u64 = env
@@ -2254,7 +2276,7 @@ impl OnboardingBridge {
         increment_source_bridged_volume(&env, &source, &asset, amount)?;
         extend_instance_ttl(&env);
         if source != target {
-            mint_loyalty_tokens(&env, &source, net_amount);
+            mint_loyalty_tokens(&env, &source, &asset, net_amount);
         }
 
         env.events()
@@ -2466,7 +2488,7 @@ impl OnboardingBridge {
         // #593: only reward loyalty when at least one transfer succeeded;
         // minting when every entry was blocked/refunded hands out free rewards.
         if num_success > 0 {
-            mint_loyalty_tokens(&env, &source, rewardable_total);
+            mint_loyalty_tokens(&env, &source, &asset, rewardable_total);
         }
 
         env.events()
@@ -3387,7 +3409,7 @@ impl OnboardingBridge {
         extend_instance_ttl(&env);
 
         if source != target {
-            mint_loyalty_tokens(&env, &source, net_amount);
+            mint_loyalty_tokens(&env, &source, &asset, net_amount);
         }
 
         env.events()
@@ -4795,6 +4817,7 @@ impl OnboardingBridge {
         let old_tier_count = read_fee_tiers(&env).map_or(0, |old| old.len());
         let new_tier_count = tiers.len();
         save_fee_tiers(&env, &tiers);
+        env.storage().instance().remove(&DataKey::TierRewardMultipliers);
         extend_instance_ttl(&env);
         env.events().publish(
             ("FeeTiersSet", old_tier_count, new_tier_count),
@@ -5126,7 +5149,17 @@ impl OnboardingBridge {
             token_client.transfer(&env.current_contract_address(), &target, &net_amount);
         }
         update_asset_counters_split(&env, &asset, fee, fee, net_amount)?;
-        mint_loyalty_tokens(&env, &target, net_amount);
+        let remaining = read_crosschain_reserve(&env, &asset);
+        let watermark_key = DataKey::ReserveLowWatermark(asset.clone());
+        let watermark: i128 = env.storage().persistent().get(&watermark_key).unwrap_or(0);
+        if env.storage().persistent().has(&watermark_key) {
+            extend_persistent_key(&env, &watermark_key, read_max_persistent_ttl(&env));
+        }
+        // Gross amount was just debited; a refill naturally re-arms this crossing.
+        if remaining < watermark && safe_math::safe_add(remaining, amount)? >= watermark {
+            env.events().publish(("ReserveLow", asset.clone()), (remaining, watermark));
+        }
+        mint_loyalty_tokens(&env, &target, &asset, net_amount);
         extend_instance_ttl(&env);
 
         env.events().publish(
@@ -5303,6 +5336,74 @@ impl OnboardingBridge {
         Ok(relayer_threshold(&env))
     }
 
+    pub fn replace_relayer(env: Env, old_pubkey: BytesN<32>, new_pubkey: BytesN<32>) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if !is_relayer(&env, &old_pubkey) { return Err(BridgeError::NotRelayer); }
+        validate_pubkey(&new_pubkey)?;
+        if old_pubkey == new_pubkey || is_relayer(&env, &new_pubkey) {
+            return Err(BridgeError::Unauthorized);
+        }
+        remove_relayer(&env, &old_pubkey);
+        add_relayer(&env, &new_pubkey)?;
+        extend_persistent_key(&env, &DataKey::Relayer(new_pubkey.clone()), read_max_persistent_ttl(&env));
+        extend_instance_ttl(&env);
+        env.events().publish(("RelayerReplaced",), (admin, old_pubkey, new_pubkey));
+        Ok(())
+    }
+
+    pub fn set_fee_tiers_with_rewards(env: Env, tiers: Vec<FeeTier>, multipliers: Vec<u32>, nonce: Option<u64>) -> Result<(), BridgeError> {
+        if tiers.len() != multipliers.len() { return Err(BridgeError::MismatchedArrays); }
+        for multiplier in multipliers.iter() {
+            if multiplier > 100_000 { return Err(BridgeError::InvalidFeeBps); }
+        }
+        Self::set_fee_tiers(env.clone(), tiers, nonce)?;
+        env.storage().instance().set(&DataKey::TierRewardMultipliers, &multipliers);
+        env.events().publish(("TierRewardsSet",), multipliers);
+        Ok(())
+    }
+
+    pub fn query_loyalty_multiplier(env: Env, source: Address, asset: Address) -> u32 {
+        loyalty_multiplier(&env, &source, &asset)
+    }
+
+    pub fn set_reserve_low_watermark(env: Env, asset: Address, amount: i128) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if amount < 0 { return Err(BridgeError::InvalidAmount); }
+        let key = DataKey::ReserveLowWatermark(asset.clone());
+        env.storage().persistent().set(&key, &amount);
+        extend_persistent_key(&env, &key, read_max_persistent_ttl(&env));
+        extend_instance_ttl(&env);
+        env.events().publish(("ReserveWatermarkSet", asset), (admin, amount));
+        Ok(())
+    }
+
+    pub fn query_reserve_low_watermark(env: Env, asset: Address) -> i128 {
+        let key = DataKey::ReserveLowWatermark(asset);
+        let amount = env.storage().persistent().get(&key).unwrap_or(0);
+        if env.storage().persistent().has(&key) {
+            extend_persistent_key(&env, &key, read_max_persistent_ttl(&env));
+        }
+        amount
+    }
+
+    /// No refund is needed: commit_fund holds a hash, not a token deposit.
+    pub fn purge_expired_commitment(env: Env, id: u64) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        let entry = read_commitment(&env, id).ok_or(BridgeError::CommitmentNotFound)?;
+        if entry.revealed { return Err(BridgeError::CommitmentAlreadyRevealed); }
+        if env.ledger().timestamp() <= entry.deadline { return Err(BridgeError::CommitmentNotMatured); }
+        env.storage().persistent().remove(&DataKey::Commitment(id));
+        extend_instance_ttl(&env);
+        env.events().publish(("CommitmentPurged",), (id, entry.source));
+        Ok(())
+    }
+
     /// Returns `true` if `pubkey` is a registered relayer.
     ///
     /// # Arguments
@@ -5452,7 +5553,7 @@ impl OnboardingBridge {
         // authorises the call) so the tier applies to the claim.
         increment_source_bridged_volume(&env, &source, &asset, amount)?;
         if source != target {
-            mint_loyalty_tokens(&env, &source, amount);
+            mint_loyalty_tokens(&env, &source, &asset, amount);
         }
         extend_instance_ttl(&env);
 
@@ -6397,7 +6498,7 @@ impl OnboardingBridge {
         extend_instance_ttl(&env);
 
         if source != target {
-            mint_loyalty_tokens(&env, &source, net_amount);
+            mint_loyalty_tokens(&env, &source, &asset, net_amount);
         }
 
         env.events().publish(
@@ -6639,7 +6740,7 @@ impl OnboardingBridge {
         increment_source_bridged_volume(&env, &source, &target_asset, received_amount)?;
 
         if source != target {
-            mint_loyalty_tokens(&env, &source, net_amount);
+            mint_loyalty_tokens(&env, &source, &target_asset, net_amount);
         }
 
         env.events().publish(
@@ -6935,7 +7036,7 @@ impl OnboardingBridge {
         // execute_meta_fund replays the same transfer flow as fund_c_address on
         // the user's behalf, so it earns the same loyalty reward.
         if params.source != params.target {
-            mint_loyalty_tokens(&env, &params.source, net_amount);
+            mint_loyalty_tokens(&env, &params.source, &params.asset, net_amount);
         }
 
         env.events().publish(
