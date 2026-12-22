@@ -52,7 +52,7 @@
   "module": "dist/esm/index.js",
   "sideEffects": false,
   "dependencies": {
-    "@stellar/stellar-sdk": "^13.0.0",
+    "@stellar/stellar-sdk": "^17.5.0",
     "buffer": "^6.0.3"
   },
   "peerDependencies": {
