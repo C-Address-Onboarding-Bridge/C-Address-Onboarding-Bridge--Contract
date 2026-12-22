@@ -1,0 +1,46 @@
+# Seed corpus for src/commit_reveal_fuzz_tests.rs (#1277).
+#
+# Every line is one scenario, replayed deterministically before the random
+# proptest cases. A scenario is a `;`-separated list of operations:
+#
+#   commit <amount> <nonce> <deadline_secs>      commit_fund; deadline = now + deadline_secs
+#   reveal <slot> <amount_delta> <nonce_delta>   reveal_fund with the committed amount/nonce
+#                                                plus the deltas (non-zero = wrong preimage)
+#   cancel <slot>                                cancel_commitment
+#   purge <slot>                                 the persistent entry is gone (expired and not
+#                                                restored); see the module docs
+#   time <secs>                                  advance the ledger timestamp
+#   ledgers <n>                                  advance the ledger sequence
+#
+# `slot` indexes the commitments made so far in the scenario (modulo their
+# count; ignored if none exist). Add a line here for every regression found.
+
+# happy path: commit, wait out the minimum delay, reveal once
+commit 10000 1 600; ledgers 5; reveal 0 0 0
+# double release: the second reveal must fail and move nothing
+commit 10000 2 600; ledgers 5; reveal 0 0 0; reveal 0 0 0
+# reveal before the minimum delay, then after it
+commit 5000 3 600; ledgers 4; reveal 0 0 0; ledgers 1; reveal 0 0 0
+# reveal at exactly the deadline (expired) and one second before it
+commit 5000 4 100; ledgers 5; time 100; reveal 0 0 0
+commit 5000 5 100; ledgers 5; time 99; reveal 0 0 0
+# deadline already passed at commit time
+commit 5000 6 0
+# wrong amount, wrong nonce, then the right preimage
+commit 7777 7 600; ledgers 5; reveal 0 1 0; reveal 0 -1 0; reveal 0 0 1; reveal 0 0 0
+# cancel before reveal, then try to reveal and cancel again
+commit 9000 8 600; cancel 0; ledgers 5; reveal 0 0 0; cancel 0
+# cancel after a successful reveal must fail
+commit 9000 9 600; ledgers 5; reveal 0 0 0; cancel 0
+# cancel after the deadline (allowed: abandoned commitments can be cleaned up)
+commit 9000 10 50; time 51; cancel 0
+# purged commitment: reveal and cancel both report not found, nothing moves
+commit 9000 11 600; ledgers 5; purge 0; reveal 0 0 0; cancel 0
+# interleaved commitments revealed out of order
+commit 1000 12 600; commit 2000 13 600; commit 3000 14 600; ledgers 5; reveal 2 0 0; reveal 0 0 0; cancel 1; reveal 1 0 0
+# same amount and nonce in two commitments: each releases exactly once
+commit 4000 15 600; commit 4000 15 600; ledgers 5; reveal 0 0 0; reveal 1 0 0; reveal 0 0 0
+# smallest amount (fee rounds to zero) and a non-positive committed amount
+commit 1 16 600; ledgers 5; reveal 0 0 0
+commit 0 17 600; ledgers 5; reveal 0 0 0
+commit -5 18 600; ledgers 5; reveal 0 0 0
