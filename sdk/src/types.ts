@@ -224,6 +224,7 @@ export interface FundCAddressWithReferralOptions extends FundCOptions {
   referrer?: string;
 }
 
+/** Options for {@link OnboardingBridgeSDK.commitFund}: the funding values with the amount hidden in `amountHash`. */
 export interface CommitFundOptions extends Omit<FundCOptions, 'amount'> {
   /** Domain-separated commitment produced by `computeCommitmentHash`. */
   amountHash: string;
@@ -240,6 +241,7 @@ export interface RevealFundOptions extends FundCOptions {
   nonce: string | number | bigint;
 }
 
+/** A stored funding commitment, as returned by {@link OnboardingBridgeSDK.queryCommitment}. Field names follow the contract. */
 export interface CommitmentEntry {
   source: string;
   target: string;
@@ -250,11 +252,13 @@ export interface CommitmentEntry {
   revealed: boolean;
 }
 
+/** Loyalty token configuration, as returned by {@link OnboardingBridgeSDK.queryLoyaltyToken}. */
 export interface LoyaltyToken {
   token: string;
   amount_per_fund: string | number | bigint;
 }
 
+/** A volume-based fee tier: `fee_bps` applies to sources whose bridged volume is within `[min_volume, max_volume]`. */
 export interface FeeTier {
   min_volume: string | number | bigint;
   max_volume: string | number | bigint;
@@ -491,6 +495,7 @@ export interface ScheduleUpgradeOptions extends UpgradeOptions {
   nonce?: string | number | bigint;
 }
 
+/** Options for {@link OnboardingBridgeSDK.executeUpgrade}. */
 export interface ExecuteUpgradeOptions {
   /** 32-byte WASM hash expected to be pending, as a 64-character hex string. */
   expectedHash: string;
@@ -499,11 +504,13 @@ export interface ExecuteUpgradeOptions {
   nonce?: string | number | bigint;
 }
 
+/** Options for {@link OnboardingBridgeSDK.cancelUpgrade}. */
 export interface CancelUpgradeOptions {
   /** Optional admin nonce consumed by the contract. */
   nonce?: string | number | bigint;
 }
 
+/** A scheduled upgrade, as returned by {@link OnboardingBridgeSDK.queryPendingUpgrade}. */
 export interface PendingUpgrade {
   /** Pending 32-byte WASM hash as a 64-character hex string. */
   newWasmHash: string;
@@ -541,6 +548,7 @@ export interface MetaFundParams {
   deadline: string | number | bigint;
 }
 
+/** A signed meta-fund request for {@link OnboardingBridgeSDK.executeMetaFund}, as produced by {@link signMetaFund}. */
 export interface ExecuteMetaFundOptions {
   params: MetaFundParams;
   /** 32-byte Ed25519 public key as hex. */
@@ -1150,37 +1158,37 @@ export interface AdminWriteOptions {
   nonce?: number | bigint;
 }
 
-/** Options for {@link OnboardingBridgeSDK.addToBlocklist}. */
+/** Options for the contract's `add_to_blocklist` call (the SDK has no wrapper for it yet). */
 export interface BlocklistOptions extends AdminWriteOptions {
   /** Address to add to the blocklist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.removeFromBlocklist}. */
+/** Options for the contract's `remove_from_blocklist` call (the SDK has no wrapper for it yet). */
 export interface RemoveFromBlocklistOptions extends AdminWriteOptions {
   /** Address to remove from the blocklist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.addToAllowlist}. */
+/** Options for the contract's `add_to_allowlist` call (the SDK has no wrapper for it yet). */
 export interface AllowlistOptions extends AdminWriteOptions {
   /** Address to add to the allowlist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.removeFromAllowlist}. */
+/** Options for the contract's `remove_from_allowlist` call (the SDK has no wrapper for it yet). */
 export interface RemoveFromAllowlistOptions extends AdminWriteOptions {
   /** Address to remove from the allowlist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.setAllowlistMode}. */
+/** Options for the contract's `set_allowlist_mode` call (the SDK has no wrapper for it yet). */
 export interface SetAllowlistModeOptions extends AdminWriteOptions {
   /** `true` to enable allowlist enforcement, `false` to disable it. */
   enabled: boolean;
 }
 
-/** Result of {@link OnboardingBridgeSDK.getAllowlistMode}. */
+/** Result of the contract's `query_allowlist_mode` call (the SDK has no wrapper for it yet). */
 export interface AllowlistMode {
   /** `true` when the contract only accepts allowlisted addresses. */
   enabled: boolean;

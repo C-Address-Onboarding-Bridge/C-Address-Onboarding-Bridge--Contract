@@ -162,6 +162,7 @@ export interface BridgeEventMap {
   '*': BridgeEventPayload;
 }
 
+/** Names accepted by {@link EventSubscriber.on}: each contract event, `'error'`, and `'*'` for all events. */
 export type BridgeEventName = keyof BridgeEventMap;
 
 /** Callback signature for a specific event. */
@@ -176,6 +177,7 @@ export type Unsubscribe = () => void;
 // Subscriber configuration
 // ---------------------------------------------------------------------------
 
+/** Options for {@link EventSubscriber}. */
 export interface EventSubscriberConfig {
   /** The deployed OnboardingBridge contract ID (C-address). */
   contractId: string;

@@ -25,12 +25,14 @@ import { Buffer } from 'buffer';
 import { ICacheProvider, InMemoryCache } from './cache';
 import { toScVals, buildSimulationTx as buildSharedSimTx } from './encoding';
 
+/** The read-only calls {@link CachedContractClient} caches. */
 export type CacheKey =
   | 'getFee'
   | 'getFeeCollector'
   | 'getAdmin'
   | 'isInitialized';
 
+/** Options for {@link CachedContractClient}: the cache backend (in memory by default) and per-call TTLs in milliseconds. */
 export interface CacheOptions {
   provider?: ICacheProvider;
   ttlMs?: Partial<Record<CacheKey, number>>;
@@ -90,14 +92,17 @@ export class CachedContractClient {
     return this.sdk.getFee();
   }
 
+  /** The fee collector address, cached (default TTL 24 hours). */
   async getFeeCollector(): Promise<string> {
     return this.sdk.getFeeCollector();
   }
 
+  /** The admin address, cached (default TTL 24 hours). */
   async getAdmin(): Promise<string> {
     return this.sdk.getAdmin();
   }
 
+  /** Whether the contract is initialised, cached (default TTL 5 minutes). */
   async isInitialized(): Promise<boolean> {
     return this.sdk.isInitialized();
   }

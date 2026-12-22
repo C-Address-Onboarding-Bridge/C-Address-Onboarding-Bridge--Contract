@@ -114,6 +114,11 @@ import {
 } from '@stellar/stellar-sdk';
 import { Buffer } from 'buffer';
 
+/**
+ * Inputs to {@link computeCommitmentHash}: everything the contract binds into
+ * a `commit_fund` commitment, so a commitment cannot be replayed on another
+ * contract, network, account pair, asset or amount.
+ */
 export interface CommitmentHashOptions {
   contractId: string;
   networkPassphrase: string;
@@ -124,6 +129,16 @@ export interface CommitmentHashOptions {
   nonce: string | number | bigint;
 }
 
+/**
+ * Compute the `amountHash` for {@link OnboardingBridgeSDK.commitFund}, exactly
+ * as the contract recomputes it in `reveal_fund`: SHA-256 over the domain tag
+ * `onboarding_bridge_commitment_v1`, the contract ID, the network ID, source,
+ * target, asset, the amount as a big-endian i128 and the nonce as a big-endian u64.
+ *
+ * @param options - The commitment inputs. Keep `nonce` secret until reveal.
+ * @returns The 32-byte hash as 64 lowercase hex characters.
+ * @throws {Error} If `amount` is not a positive i128 or `nonce` is not a u64.
+ */
 export function computeCommitmentHash(options: CommitmentHashOptions): string {
   const amount = BigInt(options.amount);
   const nonce = BigInt(options.nonce);
@@ -454,6 +469,15 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Fund a C-address like {@link OnboardingBridgeSDK.fundCAddress}, paying a
+   * share of the protocol fee to `options.referrer` in the same transaction.
+   * The share is set by {@link OnboardingBridgeSDK.setReferralRate}.
+   *
+   * @param options - Funding parameters plus the optional `referrer`.
+   * @param sourceKeypair - Signs the transaction as the source account.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async fundCAddressWithReferral(
     options: FundCAddressWithReferralOptions,
     sourceKeypair: Keypair,
@@ -548,6 +572,17 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Store a blinded funding commitment (`commit_fund`) without revealing the
+   * amount, so front-runners cannot see it. Reveal it later with
+   * {@link OnboardingBridgeSDK.revealFund} using the same amount and nonce.
+   *
+   * @param options - Source, target, asset, the {@link computeCommitmentHash}
+   *   result and the reveal deadline.
+   * @param sourceKeypair - Signs the transaction as the source account.
+   * @returns The submission result. Use {@link OnboardingBridgeSDK.commitFundAndWait}
+   *   to get the commitment ID.
+   */
   async commitFund(
     options: CommitFundOptions,
     sourceKeypair: Keypair,
@@ -636,6 +671,15 @@ export class OnboardingBridgeSDK {
     }));
   }
 
+  /**
+   * Execute a committed transfer (`reveal_fund`) after the minimum delay. The
+   * contract recomputes the commitment hash from these values and refuses any
+   * mismatch.
+   *
+   * @param options - The commitment ID and the original funding values and nonce.
+   * @param sourceKeypair - Signs the transaction as the source account.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async revealFund(
     options: RevealFundOptions,
     sourceKeypair: Keypair,
@@ -1770,6 +1814,12 @@ export class OnboardingBridgeSDK {
     return scVal ? BigInt(scValToNative(scVal)) : 0n;
   }
 
+  /**
+   * The referral share of the protocol fee, in basis points (`query_referral_rate`).
+   * `0` when no rate has been set.
+   *
+   * @throws {Error} On RPC or contract error.
+   */
   async queryReferralRate(): Promise<number> {
     const result = await withRpcHook(
       this.hooks,
@@ -1887,6 +1937,13 @@ export class OnboardingBridgeSDK {
     return scValToNative(scVal).toString();
   }
 
+  /**
+   * A funding commitment by ID (`query_commitment`).
+   *
+   * @param id - Commitment ID returned by `commit_fund`.
+   * @returns The entry, or `null` if no commitment has that ID.
+   * @throws {Error} On RPC or other contract errors.
+   */
   async queryCommitment(id: string | number | bigint): Promise<CommitmentEntry | null> {
     const result = await withRpcHook(
       this.hooks,
@@ -1911,6 +1968,12 @@ export class OnboardingBridgeSDK {
     return scVal ? scValToNative(scVal) as CommitmentEntry : null;
   }
 
+  /**
+   * The configured loyalty token and its reward (`query_loyalty_token`).
+   *
+   * @returns The token configuration, or `null` when none is set.
+   * @throws {Error} On RPC or other contract errors.
+   */
   async queryLoyaltyToken(): Promise<LoyaltyToken | null> {
     const result = await withRpcHook(
       this.hooks,
@@ -1975,6 +2038,12 @@ export class OnboardingBridgeSDK {
     return native ? native.toString() : null;
   }
 
+  /**
+   * The volume-based fee tiers (`query_fee_tiers`). With no tiers configured,
+   * the contract returns one tier covering all volume at the global fee rate.
+   *
+   * @throws {Error} On RPC or contract error.
+   */
   async queryFeeTiers(): Promise<FeeTier[]> {
     const result = await withRpcHook(
       this.hooks,
@@ -1991,6 +2060,14 @@ export class OnboardingBridgeSDK {
     return scVal ? scValToNative(scVal) as FeeTier[] : [];
   }
 
+  /**
+   * The fee tier that applies to `source` for `asset`, from its cumulative
+   * bridged volume (`query_current_tier`).
+   *
+   * @param source - The funding G-address.
+   * @param asset - The asset's contract address.
+   * @throws {Error} If an address is invalid, or on RPC or contract error.
+   */
   async queryCurrentTier(source: string, asset: string): Promise<FeeTier | null> {
     assertAccountAddress(source, 'source');
     assertContractAddress(asset, 'asset');
@@ -2260,6 +2337,15 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Set the referral share of the protocol fee (`set_referral_rate`). Admin only.
+   * A referrer receives `fee × bps / 10_000`.
+   *
+   * @param bps - Referral share in basis points of the fee (0–10 000).
+   * @param adminKeypair - Signs as the contract admin.
+   * @param nonce - Optional sequential admin nonce.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async setReferralRate(
     bps: number,
     adminKeypair: Keypair,
@@ -2323,6 +2409,16 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Configure the loyalty token rewarded on each successful funding call
+   * (`set_loyalty_token`). Admin only.
+   *
+   * @param token - The loyalty token's contract address.
+   * @param amountPerFund - Reward setting passed to the contract.
+   * @param adminKeypair - Signs as the contract admin.
+   * @param nonce - Optional sequential admin nonce.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async setLoyaltyToken(
     token: string,
     amountPerFund: string | number | bigint,
@@ -2389,6 +2485,15 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Replace the volume-based fee tiers (`set_fee_tiers`). Admin only. The fee
+   * for a funding call then follows the source's cumulative bridged volume.
+   *
+   * @param tiers - Tiers with inclusive `[min_volume, max_volume]` ranges and `fee_bps`.
+   * @param adminKeypair - Signs as the contract admin.
+   * @param nonce - Optional sequential admin nonce.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async setFeeTiers(
     tiers: FeeTier[],
     adminKeypair: Keypair,
@@ -3162,6 +3267,16 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Schedule a WASM upgrade (`schedule_upgrade`). Admin only. It becomes
+   * executable after a timelock of about 24 hours and stays executable for one
+   * more timelock window; only one upgrade can be pending.
+   *
+   * @param options - The new WASM hash and optional admin nonce.
+   * @param adminKeypair - Signs as the contract admin.
+   * @returns The submission result. Use {@link OnboardingBridgeSDK.scheduleUpgradeAndWait}
+   *   for the executable ledger.
+   */
   async scheduleUpgrade(
     options: ScheduleUpgradeOptions,
     adminKeypair: Keypair,
@@ -3194,6 +3309,14 @@ export class OnboardingBridgeSDK {
     }));
   }
 
+  /**
+   * Apply the scheduled upgrade once its timelock has passed (`execute_upgrade`).
+   * Admin only. `options.expectedHash` must equal the scheduled hash.
+   *
+   * @param options - The expected WASM hash and optional admin nonce.
+   * @param adminKeypair - Signs as the contract admin.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async executeUpgrade(
     options: ExecuteUpgradeOptions,
     adminKeypair: Keypair,
@@ -3207,6 +3330,13 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * Cancel the pending upgrade (`cancel_upgrade`). Admin only.
+   *
+   * @param options - Optional admin nonce.
+   * @param adminKeypair - Signs as the contract admin.
+   * @returns The submission result; errors are returned as `status: 'failed'`.
+   */
   async cancelUpgrade(
     options: CancelUpgradeOptions,
     adminKeypair: Keypair,
@@ -3268,6 +3398,12 @@ export class OnboardingBridgeSDK {
     );
   }
 
+  /**
+   * The scheduled upgrade, if any (`query_pending_upgrade`).
+   *
+   * @returns The pending upgrade, or `null` when none is scheduled.
+   * @throws {Error} On RPC or contract error.
+   */
   async queryPendingUpgrade(): Promise<PendingUpgrade | null> {
     const tx = this.buildSimulationTx('query_pending_upgrade', []);
     const result = await withRpcHook(

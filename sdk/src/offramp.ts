@@ -119,7 +119,7 @@ export class OffRampIntegration {
    * `params.cAddress` on Stellar.
    *
    * When `params.signer` is provided it is invoked with the built URL so the
-   * caller can attach a server-side signature (see {@link signUrl}).  This is
+   * caller can attach a server-side signature (see `signUrl`).  This is
    * required for MoonPay URLs that pre-fill `walletAddress`.
    *
    * @param params - Provider, fiat amount, fiat currency, crypto asset,

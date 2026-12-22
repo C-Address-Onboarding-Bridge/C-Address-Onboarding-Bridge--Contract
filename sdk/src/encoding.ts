@@ -104,7 +104,7 @@ export function toSingleScVal(arg: any): xdr.ScVal {
  *
  * `null` / `undefined` values are encoded as `ScVal.scvVoid()`, and nested
  * arrays are recursively encoded as `ScVal.scvVec(...)` via
- * {@link toSingleScVal}. Each element may be a {@link TypedArg} to declare its
+ * `toSingleScVal`. Each element may be a {@link TypedArg} to declare its
  * ABI type explicitly.
  *
  * @param args - Array of values (or `{ value, type }` pairs) to encode.
@@ -130,7 +130,7 @@ export function toScVals(args: any[]): xdr.ScVal[] {
  * Uses the well-known simulation source account so the RPC accepts the
  * transaction for fee-free simulation.
  *
- * @param contract         - The Soroban {@link Contract} instance.
+ * @param contract         - The Soroban `Contract` instance (from `@stellar/stellar-sdk`).
  * @param method           - Contract method name to invoke.
  * @param args             - Values (or `{ value, type }` pairs) to encode and
  *                           pass as arguments.

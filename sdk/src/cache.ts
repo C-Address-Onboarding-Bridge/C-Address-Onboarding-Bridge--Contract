@@ -6,9 +6,13 @@
  * changing the caller.
  */
 export interface ICacheProvider {
+  /** The value stored under `key`, or `undefined` when missing or expired. */
   get<T>(key: string): Promise<T | undefined>;
+  /** Store `value` under `key`, expiring after `ttlMs` milliseconds when given. */
   set<T>(key: string, value: T, ttlMs?: number): Promise<void>;
+  /** Remove `key`. */
   delete(key: string): Promise<void>;
+  /** Remove every entry. */
   clear(): Promise<void>;
 }
 
@@ -51,6 +55,7 @@ export class InMemoryCache implements ICacheProvider {
     this.sweepIntervalMs = options.sweepIntervalMs ?? 1000;
   }
 
+  /** The value stored under `key`, or `undefined` when missing or expired. Marks the entry most recently used. */
   async get<T>(key: string): Promise<T | undefined> {
     const entry = this.store.get(key);
     if (!entry) {
@@ -69,6 +74,7 @@ export class InMemoryCache implements ICacheProvider {
     return entry.value as T;
   }
 
+  /** Store `value` under `key`, expiring after `ttlMs` milliseconds when given; evicts the least recently used entries past `maxEntries`. */
   async set<T>(key: string, value: T, ttlMs?: number): Promise<void> {
     const expiresAt = ttlMs !== undefined ? Date.now() + ttlMs : undefined;
 
@@ -80,10 +86,12 @@ export class InMemoryCache implements ICacheProvider {
     this.evictOverflow();
   }
 
+  /** Remove `key`. */
   async delete(key: string): Promise<void> {
     this.store.delete(key);
   }
 
+  /** Remove every entry. */
   async clear(): Promise<void> {
     this.store.clear();
   }
