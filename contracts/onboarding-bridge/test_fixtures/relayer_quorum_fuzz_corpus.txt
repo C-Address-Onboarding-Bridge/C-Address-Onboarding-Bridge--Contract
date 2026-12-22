@@ -1,0 +1,40 @@
+# Seed corpus for src/relayer_quorum_fuzz_tests.rs (#1276).
+#
+# One scenario per line: `<relayers> <threshold> <sig>,<sig>,...` (an empty
+# signature list is written `-`). Each <sig> is `<signer>:<kind>`:
+#
+#   signer  r0..r4  registered relayer i
+#           x0..x1  key that was never registered
+#   kind    ok      valid signature over the real payload
+#           stale   valid signature over a different payload (other amount)
+#           flip    the real signature with one byte flipped
+#           swap    signature made by another key, sent under this pubkey
+#
+# Signatures are checked in list order, exactly as given. Add a line for every
+# failure proptest finds (it prints the shrunk case).
+
+# exact quorum, over quorum, one short, empty
+3 2 r0:ok,r1:ok
+3 2 r0:ok,r1:ok,r2:ok
+3 2 r0:ok
+3 1 -
+# duplicates: same relayer twice counts once and is rejected
+3 2 r0:ok,r0:ok
+3 1 r1:ok,r2:ok,r1:ok
+# ordering: an invalid signature anywhere rejects the whole set
+3 2 r0:ok,r1:ok,r2:flip
+3 2 r2:flip,r0:ok,r1:ok
+# unregistered signer, before and after a valid quorum
+3 2 x0:ok,r0:ok,r1:ok
+3 2 r0:ok,r1:ok,x1:ok
+# replayed or forged signatures
+3 1 r0:stale
+3 1 r0:swap
+2 2 r0:ok,r1:swap
+# threshold equals the relayer count, in reverse order
+5 5 r4:ok,r3:ok,r2:ok,r1:ok,r0:ok
+5 5 r4:ok,r3:ok,r2:ok,r1:ok
+# precedence follows list order: the first failing signature decides the error
+3 2 r0:flip,x0:ok
+3 2 r0:ok,r0:flip
+1 1 r0:ok

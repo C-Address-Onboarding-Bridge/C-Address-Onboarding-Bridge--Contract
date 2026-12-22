@@ -1,0 +1,28 @@
+# cargo-mutants configuration (#1273), used by the nightly "Mutation tests"
+# job in .github/workflows/nightly-tests.yml. Run locally with:
+#
+#   cargo install cargo-mutants --locked
+#   cargo mutants -p onboarding-bridge --features testutils
+#
+# Scope: only the fee arithmetic and the authorization paths, so a nightly run
+# stays affordable and every surviving mutant is about money or access.
+
+# Fee calculation and tier/cap lookup, plus everything the nightly run should
+# treat as auth: the admin nonce check and every function that loads the
+# stored admin and calls admin.require_auth() (the same list as
+# ADMIN_FUNCTIONS in src/admin_auth_matrix_tests.rs).
+examine_re = [
+  # fee math
+  '\b(calculate_fee|calculate_effective_fee|get_effective_fee_bps|get_tiered_fee_bps|read_fee_bps|withdraw_fees)\b',
+  # authorization
+  '\b(consume_nonce|consume_auth_nonce|check_access)\b',
+  '\bOnboardingBridge::(set_fee_bps|set_source_daily_limit|set_crosschain_max_per_event|set_crosschain_daily_limit|set_asset_daily_limit|set_asset_fee_cap|set_fee_collector|propose_new_fee_collector|set_admin|propose_new_admin|clear_pending_admin|clear_pending_fee_collector|set_minimum_amount|set_asset_minimum_amount|set_max_withdraw_per_tx|set_max_withdraw_per_window|set_referral_rate|pause|unpause|upgrade|schedule_upgrade|execute_upgrade|cancel_upgrade|emergency_migrate|add_to_blocklist|remove_from_blocklist|add_to_allowlist|remove_from_allowlist|set_allowlist_mode|reclaim_tokens|add_asset|remove_asset|add_swap_pool|remove_swap_pool|set_loyalty_token|set_fee_tiers|fund_crosschain_reserve|withdraw_crosschain_reserve|add_relayer|remove_relayer|set_relayer_threshold|set_timelock_cancel_window|extend_instance_ttl|extend_persistent_ttl|extend_source_persistent_ttl|set_max_instance_ttl|set_max_persistent_ttl)\b',
+]
+
+# Only the contract crate's unit tests decide whether a mutant is caught: the
+# gas benchmark binary measures cost and asserts nothing about behaviour.
+additional_cargo_test_args = ["--lib"]
+
+# Mutated fee code can loop or overflow; give each mutant room but not forever.
+timeout_multiplier = 3.0
+minimum_test_timeout = 120
