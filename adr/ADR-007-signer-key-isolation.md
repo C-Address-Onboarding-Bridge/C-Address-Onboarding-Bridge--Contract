@@ -28,10 +28,13 @@ Split key custody from the relayer process:
   and exposes only `POST /sign`. Each signing operator runs their own
   instance, on infrastructure they control, and gives the main relayer their
   service's URL (`RELAYER_SIGNER_URLS`, comma-separated, in the same order as
-  the on-chain relayer registration) and the matching public keys
-  (`RELAYER_SIGNER_PUBKEYS`, in the same order). The relayer checks each
-  response against its configured key and verifies the Ed25519 signature
-  locally before counting it toward the threshold.
+  the on-chain relayer registration), the matching public keys
+  (`RELAYER_SIGNER_PUBKEYS`, in the same order), and that service's bearer
+  token (`RELAYER_SIGNER_AUTH_TOKENS`, same order, matching that signer's own
+  `SIGNER_AUTH_TOKEN`). The relayer sends `Authorization: Bearer <token>` on
+  every `/sign` call, and checks each response against its configured key and
+  verifies the Ed25519 signature locally before counting it toward the
+  threshold.
 - `{ privateKey }` nodes remain supported for local development only. The
   `RelayerService` constructor logs a loud warning whenever more than one
   in-process key is configured, since that's exactly the setup this ADR

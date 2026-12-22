@@ -49,6 +49,7 @@
  */
 
 import * as http from 'http';
+import * as crypto from 'crypto';
 import { Keypair } from '@stellar/stellar-sdk';
 import { type BridgeEvent, validateBridgeEvent, computePayloadHash } from './payload';
 
@@ -145,7 +146,8 @@ export function startSignerService(
       res.end('Not Found');
       return;
     }
-    if (req.headers.authorization !== `Bearer ${authToken}`) {
+    const providedAuth = req.headers.authorization;
+    if (typeof providedAuth !== 'string' || !constantTimeTokenEquals(providedAuth, `Bearer ${authToken}`)) {
       res.writeHead(401);
       res.end('Unauthorized');
       return;
