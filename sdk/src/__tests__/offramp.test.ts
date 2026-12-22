@@ -607,9 +607,10 @@ describe('OffRampIntegration', () => {
       expect(() => offramp.compareProviders('0', 'XLM', 'USD'))
         .toThrow(/amount must be a well-formed positive numeric string/);
 
-      // Very large amount - floating point precision may vary
+      // Very large amount - exceeds MoonPay's configured maxAmount ('50000'),
+      // so compareProviders correctly excludes it from the comparison (#693).
       let comparison = offramp.compareProviders('999999999', 'XLM', 'USD');
-      expect(parseFloat(comparison.moonpay?.feeAmount || '0')).toBeCloseTo(44999999.96, 1);
+      expect(comparison.moonpay).toBeUndefined();
       
       // Decimal amount
       comparison = offramp.compareProviders('100.50', 'XLM', 'USD');

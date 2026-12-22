@@ -179,6 +179,8 @@ pub enum BridgeError {
     ContractDeactivated = 40,
     /// The `targets` array passed to `batch_fund_c_address` exceeds `MAX_BATCH_SIZE` (100).
     BatchTooLarge = 41,
+    /// `batch_claim_timelocked` exceeds `MAX_TIMELOCK_CLAIM_BATCH_SIZE` (25).
+    TimelockClaimBatchTooLarge = 58,
     /// An address's strkey representation exceeds `MAX_STRKEY_LEN` (64) bytes.
     InvalidAddress = 42,
     /// The same relayer pubkey appeared more than once in `sigs`.
@@ -210,7 +212,7 @@ pub enum BridgeError {
     InvalidFeeBps = 56,
     /// A pending admin or fee-collector proposal has passed its expiry ledger.
     PendingTransferExpired = 57,
-    // Next free discriminant: 58. Always take the next unused value here and
+    // Next free discriminant: 59. Always take the next unused value here and
     // never renumber an existing variant — clients match on these values.
 }
 
@@ -231,6 +233,11 @@ pub enum DataKey {
     AllowlistMode,
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
+    // Issue #1163: global per-asset daily outflow cap, enforced in addition
+    // to (not instead of) the per-source limit above, so a source with no
+    // per-source entry is still bounded by this contract-wide ceiling.
+    AssetDailyLimit(Address),
+    AssetDailyUsage(Address, u64),
     AssetFeeCap(Address),
     Nonce(Address),
     ReferralRate,
@@ -311,6 +318,7 @@ pub enum DataKey {
     // Issue #1099: every asset that ever had counters or a cross-chain
     // reserve, so `emergency_migrate` can export de-whitelisted assets.
     KnownAssets,
+    TimelockVesting(u64),
 }
 
 // ---------------------------------------------------------------------------
@@ -320,6 +328,7 @@ pub enum DataKey {
 const MAX_FEE_BPS: u32 = 1_000;
 const FEE_DENOMINATOR: i128 = 10_000;
 const MAX_BATCH_SIZE: u32 = 100;
+const MAX_TIMELOCK_CLAIM_BATCH_SIZE: u32 = 25;
 /// Maximum number of tiers accepted by `set_fee_tiers`. `get_tiered_fee_bps`
 /// / `find_current_tier` scan the full tier list linearly on every funding
 /// call, so this bounds the per-call cost of that scan.
@@ -349,6 +358,15 @@ const DAILY_USAGE_TTL_LEDGERS: u32 = 17_280 + 1_000;
 const UPGRADE_EXECUTION_WINDOW_LEDGERS: u32 = UPGRADE_TIMELOCK_LEDGERS;
 /// Minimum ledgers between commit_fund and reveal_fund (~25 s at 5 s/ledger).
 const COMMIT_REVEAL_MIN_DELAY_LEDGERS: u32 = 5;
+/// Conservative upper-bound estimate of real-world ledger close time, used
+/// only to translate `COMMIT_REVEAL_MIN_DELAY_LEDGERS` (a ledger *count*)
+/// into a minimum wall-clock buffer that `commit_fund` must leave before its
+/// caller-supplied `deadline` (a *timestamp*). Deliberately rounded up from
+/// the network's typical ~5 s/ledger average used elsewhere in this file, so
+/// that a deadline which is only just long enough in theory still clears
+/// `COMMIT_REVEAL_MIN_DELAY_LEDGERS` in practice under real ledger timing
+/// variance, rather than leaving a commitment that can never be revealed.
+const APPROX_LEDGER_CLOSE_TIME_SECS: u64 = 6;
 /// Ledgers a pending admin / fee-collector proposal stays acceptable (~7 days at 5 s/ledger).
 const PENDING_TRANSFER_EXPIRY_LEDGERS: u32 = 120_960;
 /// Size of the stack buffer used to hold an address's strkey while hashing it.
@@ -395,6 +413,39 @@ pub struct BridgeConfigData {
     pub fee_bps: u32,
     pub paused: bool,
     pub allowlist_mode: bool,
+}
+
+/// Snapshot of the contract-wide settings exposed by individual query methods.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigSnapshot {
+    pub fee_bps: u32,
+    pub referral_rate_bps: u32,
+    pub minimum_amount: i128,
+    pub max_withdraw_per_tx: i128,
+    pub max_withdraw_per_window: i128,
+    pub max_instance_ttl: u32,
+    pub max_persistent_ttl: u32,
+    pub max_allowed_ttl: u32,
+    pub critical_entry_ttl_threshold: u32,
+    pub relayer_threshold: u32,
+    pub fee_tiers: Vec<FeeTier>,
+    pub loyalty_token: Option<Address>,
+    pub loyalty_reward_bps: u32,
+    pub loyalty_min_qualifying_amount: i128,
+    pub paused: bool,
+    pub allowlist_mode: bool,
+}
+
+/// Fee and reward breakdown for a hypothetical funding operation.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FundSimulation {
+    pub gross_amount: i128,
+    pub fee: i128,
+    pub referral_share: i128,
+    pub loyalty_reward: i128,
+    pub net_amount: i128,
 }
 
 /// Packed per-asset counters stored in a single persistent-storage entry.
@@ -461,13 +512,14 @@ pub struct RelayerSig {
 pub struct TimelockEntry {
     /// The address that deposited the tokens.
     pub source: Address,
-    /// The address that will receive the net amount after `release_time`.
+    /// The address that will receive net amounts as they are claimed.
     pub target: Address,
     /// The token contract address.
     pub asset: Address,
     /// Gross amount deposited (fee is deducted at claim time).
     pub amount: i128,
-    /// Unix timestamp (seconds) after which `claim_timelocked` may be called.
+    /// Unix timestamp (seconds) when cancellation ends and reclaim grace starts
+    /// for legacy entries.
     pub release_time: u64,
     /// Unix timestamp (seconds) before which nothing may be claimed. `0` means
     /// no cliff: vesting starts at deposit time.
@@ -481,25 +533,28 @@ pub struct TimelockEntry {
     pub cancelled: bool,
 }
 
-/// Gross amount of `entry` that has vested at `now`.
-///
-/// Vesting is linear between `cliff_time` (or the deposit time when
-/// `cliff_time == 0`) and `release_time`. Before the cliff nothing has vested;
-/// at or after `release_time` the whole amount has vested.
-fn vested_amount(entry: &TimelockEntry, now: u64) -> i128 {
-    if now >= entry.release_time {
-        return entry.amount;
+/// Gross amount vested at `now` for a stored linear schedule.
+fn vested_amount(
+    amount: i128,
+    start: u64,
+    end: u64,
+    now: u64,
+) -> Result<i128, BridgeError> {
+    if end <= start {
+        return Err(BridgeError::InvalidReleaseTime);
     }
-    let start = entry.cliff_time;
-    if start == 0 || now < start {
-        return 0;
+    if now <= start {
+        return Ok(0);
     }
+    if now >= end {
+        return Ok(amount);
+    }
+
     let elapsed = (now - start) as i128;
-    let duration = (entry.release_time - start) as i128;
-    if duration <= 0 {
-        return entry.amount;
-    }
-    entry.amount * elapsed / duration
+    let duration = (end - start) as i128;
+    let whole = safe_math::safe_mul(amount / duration, elapsed)?;
+    let fraction = safe_math::safe_mul(amount % duration, elapsed)? / duration;
+    safe_math::safe_add(whole, fraction)
 }
 
 /// A scheduled WASM upgrade waiting for its timelock to elapse.
@@ -848,6 +903,153 @@ fn read_timelock_entry(env: &Env, id: u64) -> Option<TimelockEntry> {
     env.storage().persistent().get(&DataKey::Timelock(id))
 }
 
+fn read_timelock_vesting(env: &Env, id: u64) -> Option<(u64, u64)> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TimelockVesting(id))
+}
+
+fn fund_timelocked_inner(
+    env: &Env,
+    source: Address,
+    target: Address,
+    asset: Address,
+    amount: i128,
+    release_time: u64,
+    cliff_time: u64,
+    vesting_end: Option<u64>,
+    nonce: Option<u64>,
+    deadline: Option<u64>,
+) -> Result<u64, BridgeError> {
+    check_initialized(env)?;
+    check_not_paused(env)?;
+
+    if let Some(dl) = deadline {
+        if env.ledger().timestamp() > dl {
+            return Err(BridgeError::TransactionExpired);
+        }
+    }
+    if amount <= 0 || amount < read_minimum_amount(env) {
+        return Err(BridgeError::InvalidAmount);
+    }
+    let now = env.ledger().timestamp();
+    let maximum_time = now.saturating_add(MAX_TIMELOCK_DELAY_SECONDS);
+    let invalid_vesting_end = match vesting_end {
+        Some(end) => {
+            let start = if cliff_time == 0 { now } else { cliff_time };
+            end <= release_time || end > maximum_time || end <= start
+        }
+        None => false,
+    };
+    if release_time <= now
+        || release_time > maximum_time
+        || (cliff_time > 0 && cliff_time > release_time)
+        || invalid_vesting_end
+    {
+        return Err(BridgeError::InvalidReleaseTime);
+    }
+
+    check_access(env, &target)?;
+    check_asset_whitelisted(env, &asset)?;
+    check_daily_limit(env, &source, &asset, amount)?;
+
+    source.require_auth();
+    consume_nonce(env, &source, nonce)?;
+
+    let token_client = token::Client::new(env, &asset);
+    token_client.transfer(&source, &env.current_contract_address(), &amount);
+
+    let id = next_timelock_id(env);
+    save_timelock_entry(
+        env,
+        id,
+        &TimelockEntry {
+            source: source.clone(),
+            target: target.clone(),
+            asset: asset.clone(),
+            amount,
+            release_time,
+            cliff_time,
+            claimed_amount: 0,
+            claimed: false,
+            cancelled: false,
+        },
+    );
+    if let Some(end) = vesting_end {
+        let start = if cliff_time == 0 { now } else { cliff_time };
+        env.storage()
+            .persistent()
+            .set(&DataKey::TimelockVesting(id), &(start, end));
+    }
+    increment_locked_timelock(env, &asset, amount)?;
+    increment_user_deposit(env, &source, &asset, amount)?;
+    increment_source_bridged_volume(env, &source, &asset, amount)?;
+    if source != target {
+        mint_loyalty_tokens(env, &source, amount);
+    }
+    extend_instance_ttl(env);
+
+    env.events().publish(
+        ("TimelockCreated", source, target),
+        (id, amount, asset, release_time, cliff_time),
+    );
+    Ok(id)
+}
+
+fn claim_timelocked_inner(env: &Env, id: u64) -> Result<(), BridgeError> {
+    check_initialized(env)?;
+    check_recovery_allowed(env)?;
+
+    let mut entry = read_timelock_entry(env, id).ok_or(BridgeError::TimelockNotFound)?;
+    if entry.claimed || entry.cancelled {
+        return Err(BridgeError::Unauthorized);
+    }
+    let now = env.ledger().timestamp();
+    let vesting = read_timelock_vesting(env, id);
+    let vested = if let Some((start, end)) = vesting {
+        if now < start {
+            return Err(BridgeError::TimelockNotMatured);
+        }
+        vested_amount(entry.amount, start, end, now)?
+    } else {
+        if now < entry.release_time {
+            return Err(BridgeError::TimelockNotMatured);
+        }
+        entry.amount
+    };
+    let claim_amount = safe_math::safe_sub(vested, entry.claimed_amount)?;
+    if claim_amount <= 0 {
+        return Err(BridgeError::TimelockNotMatured);
+    }
+    entry.target.require_auth();
+
+    entry.claimed_amount = vested;
+    entry.claimed = vested == entry.amount;
+    save_timelock_entry(env, id, &entry);
+
+    let (_, fee, net_amount) =
+        calculate_effective_fee(env, &entry.source, &entry.asset, claim_amount)?;
+
+    decrement_locked_timelock(env, &entry.asset, claim_amount)?;
+    if net_amount > 0 {
+        let token_client = token::Client::new(env, &entry.asset);
+        token_client.transfer(&env.current_contract_address(), &entry.target, &net_amount);
+    }
+    update_asset_counters(env, &entry.asset, fee, net_amount)?;
+    if entry.claimed {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockVesting(id));
+    }
+    extend_instance_ttl(env);
+
+    env.events().publish(
+        ("TimelockClaimed", entry.target.clone()),
+        (id, net_amount, fee, entry.asset.clone()),
+    );
+    Ok(())
+}
+
 fn increment_user_deposit(
     env: &Env,
     source: &Address,
@@ -1037,6 +1239,20 @@ fn calculate_fee(amount: i128, fee_bps: u32) -> Result<i128, BridgeError> {
     } else {
         Ok(quotient)
     }
+}
+
+fn calculate_effective_fee(
+    env: &Env,
+    source: &Address,
+    asset: &Address,
+    gross_amount: i128,
+) -> Result<(u32, i128, i128), BridgeError> {
+    let global_fee_bps = read_fee_bps(env);
+    let tiered_fee_bps = get_tiered_fee_bps(env, source, asset, global_fee_bps);
+    let effective_fee_bps = get_effective_fee_bps(env, asset, tiered_fee_bps);
+    let fee = calculate_fee(gross_amount, effective_fee_bps)?;
+    let net_amount = safe_math::safe_sub(gross_amount, fee)?;
+    Ok((effective_fee_bps, fee, net_amount))
 }
 
 /// Splits `total_fee` across `weights` proportionally, rounding each share up
@@ -1674,6 +1890,25 @@ fn read_source_daily_limit(env: &Env, source: &Address, asset: &Address) -> i128
         .unwrap_or(0)
 }
 
+// Issue #1163: global per-asset daily outflow cap. Tracked independently of
+// the per-source limit/usage above — both are checked and both are updated
+// on every call, so a fresh or sybil source address (no `SourceDailyLimit`
+// entry) is still bounded by this contract-wide ceiling. Kept at the same
+// "0 means unlimited" convention as the per-source limit for consistency.
+
+fn save_asset_daily_limit(env: &Env, asset: &Address, limit: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::AssetDailyLimit(asset.clone()), &limit);
+}
+
+fn read_asset_daily_limit(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::AssetDailyLimit(asset.clone()))
+        .unwrap_or(0)
+}
+
 /// Length of one rolling-window bucket, in seconds.
 const DAILY_WINDOW_BUCKET_SECS: u64 = 3_600;
 
@@ -1699,13 +1934,28 @@ fn rolling_window_usage(env: &Env, source: &Address, asset: &Address, bucket: u6
     total
 }
 
-/// Enforces the rolling 24-hour daily limit for `(source, asset)` and records
-/// `amount` against the current hourly bucket.
+/// Sums the global per-asset usage recorded in the rolling 24-hour window
+/// ending at the current hourly bucket, across every source. Mirrors
+/// [`rolling_window_usage`] but keyed by asset alone.
+fn asset_rolling_window_usage(env: &Env, asset: &Address, bucket: u64) -> i128 {
+    let mut total: i128 = 0;
+    let first = bucket.saturating_sub(DAILY_WINDOW_BUCKETS - 1);
+    for b in first..=bucket {
+        let key = DataKey::AssetDailyUsage(asset.clone(), b);
+        let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+        total = total.saturating_add(used);
+    }
+    total
+}
+
+/// Enforces the rolling 24-hour daily limit for `(source, asset)` *and* the
+/// global per-asset cap (issue #1163), recording `amount` against both the
+/// per-source and the per-asset current hourly bucket.
 ///
 /// Usage is recorded even when no limit is configured (`limit == 0`), so a
 /// limit set later in the window immediately accounts for volume already
-/// bridged. The extra writes are bounded (one bucket per call) and are pruned
-/// implicitly: buckets older than the window are never read again.
+/// bridged. The extra writes are bounded (two buckets per call) and are
+/// pruned implicitly: buckets older than the window are never read again.
 fn check_daily_limit(
     env: &Env,
     source: &Address,
@@ -1724,9 +1974,123 @@ fn check_daily_limit(
             return Err(BridgeError::DailyLimitExceeded);
         }
     }
+
+    let asset_limit = read_asset_daily_limit(env, asset);
+    let asset_key = DataKey::AssetDailyUsage(asset.clone(), bucket);
+    let asset_used: i128 = env.storage().temporary().get(&asset_key).unwrap_or(0);
+    let asset_updated = safe_math::safe_add(asset_used, amount)?;
+    if asset_limit != 0 {
+        let asset_window_used = asset_rolling_window_usage(env, asset, bucket);
+        let asset_projected = safe_math::safe_add(asset_window_used, amount)?;
+        if asset_projected > asset_limit {
+            return Err(BridgeError::DailyLimitExceeded);
+        }
+    }
+
+    // Both counters are independent and both must be updated — the global
+    // counter would otherwise under-count outflow that the per-source branch
+    // above already allowed through.
     env.storage().temporary().set(&key, &updated);
-    // Temporary entries are not auto-extended; keep the counter alive for the
-    // remainder of the day (plus a margin) so it expires once the day rolls over.
+    env.storage().temporary().set(&asset_key, &asset_updated);
+    // Temporary entries are not auto-extended; keep the counters alive for
+    // the remainder of the day (plus a margin) so they expire once the day
+    // rolls over.
+    env.storage()
+        .temporary()
+        .extend_ttl(&key, DAILY_USAGE_TTL_LEDGERS, DAILY_USAGE_TTL_LEDGERS);
+    env.storage().temporary().extend_ttl(
+        &asset_key,
+        DAILY_USAGE_TTL_LEDGERS,
+        DAILY_USAGE_TTL_LEDGERS,
+    );
+    Ok(())
+}
+
+// --- Cross-chain payout cap helpers (issue #1165) ---
+//
+// fund_c_address_crosschain has no source address to key a per-source daily
+// limit by (it credits a target based on relayer attestations, not a
+// bridge-initiated withdrawal), so its only historical bound was the reserve
+// balance itself: any quorum of relayer signatures could drain an entire
+// asset's reserve in one call. These two caps close that gap. Unlike every
+// other limit in this contract, an unset (`0`) cap here is fail-closed
+// (rejected with `CrosschainLimitNotConfigured`), not "unlimited" — defaulting
+// to unlimited would just reproduce the same "admin forgot to configure it"
+// failure mode this issue exists to fix, for the single highest-severity path
+// in the contract. This intentionally does NOT add a time-delay/timelock for
+// large payouts; that is a further defense-in-depth measure (a queue/claim
+// step) that is a larger architectural change and is not implemented here.
+
+fn save_crosschain_max_per_event(env: &Env, asset: &Address, max_amount: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::CrosschainMaxPerEvent(asset.clone()), &max_amount);
+}
+
+fn read_crosschain_max_per_event(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CrosschainMaxPerEvent(asset.clone()))
+        .unwrap_or(0)
+}
+
+fn save_crosschain_daily_limit(env: &Env, asset: &Address, limit: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::CrosschainDailyLimit(asset.clone()), &limit);
+}
+
+fn read_crosschain_daily_limit(env: &Env, asset: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::CrosschainDailyLimit(asset.clone()))
+        .unwrap_or(0)
+}
+
+/// Sums cross-chain payout usage recorded in the rolling 24-hour window
+/// ending at `bucket`, mirroring [`rolling_window_usage`]'s bucketing scheme.
+fn crosschain_rolling_window_usage(env: &Env, asset: &Address, bucket: u64) -> i128 {
+    let mut total: i128 = 0;
+    let first = bucket.saturating_sub(DAILY_WINDOW_BUCKETS - 1);
+    for b in first..=bucket {
+        let key = DataKey::CrosschainDailyUsage(asset.clone(), b);
+        let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+        total = total.saturating_add(used);
+    }
+    total
+}
+
+/// Enforces both the per-event and rolling 24-hour daily cross-chain payout
+/// caps for `asset`, and records `amount` against the current hourly bucket.
+/// Fail-closed: either cap being unset (`0`) rejects the call rather than
+/// treating it as unlimited.
+fn check_crosschain_payout_limits(
+    env: &Env,
+    asset: &Address,
+    amount: i128,
+) -> Result<(), BridgeError> {
+    let max_per_event = read_crosschain_max_per_event(env, asset);
+    if max_per_event == 0 {
+        return Err(BridgeError::CrosschainLimitNotConfigured);
+    }
+    if amount > max_per_event {
+        return Err(BridgeError::CrosschainMaxPerEventExceeded);
+    }
+
+    let daily_limit = read_crosschain_daily_limit(env, asset);
+    if daily_limit == 0 {
+        return Err(BridgeError::CrosschainLimitNotConfigured);
+    }
+    let bucket = current_day(env);
+    let key = DataKey::CrosschainDailyUsage(asset.clone(), bucket);
+    let used: i128 = env.storage().temporary().get(&key).unwrap_or(0);
+    let updated = safe_math::safe_add(used, amount)?;
+    let window_used = crosschain_rolling_window_usage(env, asset, bucket);
+    let projected = safe_math::safe_add(window_used, amount)?;
+    if projected > daily_limit {
+        return Err(BridgeError::CrosschainDailyLimitExceeded);
+    }
+    env.storage().temporary().set(&key, &updated);
     env.storage()
         .temporary()
         .extend_ttl(&key, DAILY_USAGE_TTL_LEDGERS, DAILY_USAGE_TTL_LEDGERS);
@@ -2236,11 +2600,7 @@ impl OnboardingBridge {
         source.require_auth();
         consume_nonce(&env, &source, nonce)?;
 
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
-        let effective_fee_bps = get_effective_fee_bps(&env, &asset, tiered_fee_bps);
-        let fee = calculate_fee(amount, effective_fee_bps)?;
-        let net_amount = safe_math::safe_sub(amount, fee)?;
+        let (_, fee, net_amount) = calculate_effective_fee(&env, &source, &asset, amount)?;
 
         let token_client = token::Client::new(&env, &asset);
         let contract_addr = env.current_contract_address();
@@ -2609,6 +2969,141 @@ impl OnboardingBridge {
         Ok(())
     }
 
+    /// Sets the maximum gross `amount` a single `fund_c_address_crosschain`
+    /// call may pay out for `asset`.
+    ///
+    /// Issue #1165: this path has no source address to bound with
+    /// `set_source_daily_limit`, so it previously had no limit beyond the
+    /// reserve balance. Unlike that limit, `0`/unset here is **not**
+    /// "unlimited" — `fund_c_address_crosschain` rejects every call for an
+    /// asset that has no cap configured ([`BridgeError::CrosschainLimitNotConfigured`]).
+    /// Use `cap_amount` of at least `1` to opt the asset in.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset the cap applies to.
+    /// * `cap_amount` (`i128`) — Maximum gross amount per call. Must be positive.
+    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()`.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::InvalidAmount`] — `cap_amount` ≤ 0.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    ///
+    /// # Events
+    ///
+    /// * `("CrosschainMaxPerEventChanged", old_cap, cap_amount)` — data: `(admin, asset)`
+    pub fn set_crosschain_max_per_event(
+        env: Env,
+        asset: Address,
+        cap_amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if cap_amount <= 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        check_asset_whitelisted(&env, &asset)?;
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+
+        let old_cap = read_crosschain_max_per_event(&env, &asset);
+        save_crosschain_max_per_event(&env, &asset, cap_amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("CrosschainMaxPerEventChanged", old_cap, cap_amount),
+            (admin, asset),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the configured per-event cross-chain payout cap for `asset`
+    /// (`0` if none is configured, in which case `fund_c_address_crosschain`
+    /// rejects every call for this asset).
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_crosschain_max_per_event(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_crosschain_max_per_event(&env, &asset))
+    }
+
+    /// Sets the maximum aggregate `asset` volume `fund_c_address_crosschain`
+    /// may pay out across all calls in any rolling 24-hour window (hourly
+    /// buckets of 3 600 seconds, mirroring `set_source_daily_limit`).
+    ///
+    /// Issue #1165: like [`Self::set_crosschain_max_per_event`], `0`/unset
+    /// here is fail-closed, not "unlimited" — see
+    /// [`BridgeError::CrosschainLimitNotConfigured`].
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset the cap applies to.
+    /// * `limit_amount` (`i128`) — Maximum aggregate gross amount per rolling
+    ///   24-hour window. Must be positive.
+    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()`.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::InvalidAmount`] — `limit_amount` ≤ 0.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    ///
+    /// # Events
+    ///
+    /// * `("CrosschainDailyLimitChanged", old_limit, limit_amount)` — data: `(admin, asset)`
+    pub fn set_crosschain_daily_limit(
+        env: Env,
+        asset: Address,
+        limit_amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if limit_amount <= 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        check_asset_whitelisted(&env, &asset)?;
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+
+        let old_limit = read_crosschain_daily_limit(&env, &asset);
+        save_crosschain_daily_limit(&env, &asset, limit_amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("CrosschainDailyLimitChanged", old_limit, limit_amount),
+            (admin, asset),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the configured rolling 24-hour cross-chain payout cap for
+    /// `asset` (`0` if none is configured, in which case
+    /// `fund_c_address_crosschain` rejects every call for this asset).
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_crosschain_daily_limit(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_crosschain_daily_limit(&env, &asset))
+    }
+
     /// Returns the daily transfer limit for a `(source, asset)` pair.
     ///
     /// Returns `0` if no limit has been configured, meaning transfers are
@@ -2629,6 +3124,77 @@ impl OnboardingBridge {
     ) -> Result<i128, BridgeError> {
         check_initialized(&env)?;
         Ok(read_source_daily_limit(&env, &source, &asset))
+    }
+
+    /// Sets (or clears) the GLOBAL per-asset daily outflow cap (issue #1163).
+    ///
+    /// This is enforced in addition to, not instead of, any per-source limit
+    /// configured via [`Self::set_source_daily_limit`]: both must pass for a
+    /// transfer to succeed. Unlike the per-source limit, this cap applies to
+    /// every source address moving `asset` through this contract, including
+    /// one with no per-source entry at all — the control operators need to
+    /// bound total exposure without first knowing every source address in
+    /// advance.
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset the global cap applies to.
+    /// * `limit_amount` (`i128`) — Maximum gross tokens of `asset` allowed
+    ///   through this contract (summed across all sources) in any rolling
+    ///   24-hour window. Use `0` to disable.
+    /// * `nonce` (`Option<u64>`) — Optional sequential nonce for the admin.
+    ///
+    /// # Authorization
+    ///
+    /// Requires the current admin's `require_auth()`.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    /// * [`BridgeError::DuplicateNonce`] — `nonce` mismatch.
+    pub fn set_asset_daily_limit(
+        env: Env,
+        asset: Address,
+        limit_amount: i128,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if limit_amount < 0 {
+            return Err(BridgeError::InvalidAmount);
+        }
+        check_asset_whitelisted(&env, &asset)?;
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+
+        let old_limit = read_asset_daily_limit(&env, &asset);
+        save_asset_daily_limit(&env, &asset, limit_amount);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("AssetDailyLimitChanged", old_limit, limit_amount),
+            (admin, asset),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the GLOBAL per-asset daily transfer limit (issue #1163).
+    ///
+    /// Returns `0` if no global cap has been configured, meaning transfers
+    /// of `asset` are unrestricted at the contract-wide level (per-source
+    /// limits, if any, still apply independently).
+    ///
+    /// # Arguments
+    ///
+    /// * `asset` (`Address`) — The asset to query.
+    ///
+    /// # Errors
+    ///
+    /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
+    pub fn query_asset_daily_limit(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_asset_daily_limit(&env, &asset))
     }
 
     /// Returns the cumulative gross amount `source` has deposited in `asset`
@@ -3356,11 +3922,7 @@ impl OnboardingBridge {
         let contract_addr = env.current_contract_address();
         token_client.transfer(&source, &contract_addr, &amount);
 
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
-        let effective_fee_bps = get_effective_fee_bps(&env, &asset, tiered_fee_bps);
-        let fee = calculate_fee(amount, effective_fee_bps)?;
-        let net_amount = safe_math::safe_sub(amount, fee)?;
+        let (_, fee, net_amount) = calculate_effective_fee(&env, &source, &asset, amount)?;
 
         if net_amount > 0 {
             token_client.transfer(&contract_addr, &target, &net_amount);
@@ -3602,13 +4164,55 @@ impl OnboardingBridge {
         amount: i128,
     ) -> Result<(u32, i128, i128), BridgeError> {
         check_initialized(&env)?;
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
-        let cap = read_asset_fee_cap(&env, &asset);
-        let effective_fee_bps = tiered_fee_bps.min(cap);
-        let fee = calculate_fee(amount, effective_fee_bps)?;
-        let net = safe_math::safe_sub(amount, fee)?;
-        Ok((effective_fee_bps, fee, net))
+        calculate_effective_fee(&env, &source, &asset, amount)
+    }
+
+    /// Simulates the fee, referral split, loyalty reward, and net amount for
+    /// a funding operation without changing contract state.
+    ///
+    /// The fee calculation uses the same tier and asset-cap resolution as
+    /// `fund_c_address`. Loyalty reward is zero when no loyalty token is
+    /// configured or the net amount is below its qualifying minimum. The
+    /// reward assumes a recipient distinct from `source`, as this query does
+    /// not take a recipient argument.
+    pub fn query_simulate_fund(
+        env: Env,
+        source: Address,
+        asset: Address,
+        gross_amount: i128,
+        referrer: Option<Address>,
+    ) -> Result<FundSimulation, BridgeError> {
+        check_initialized(&env)?;
+        if gross_amount <= 0 || gross_amount < read_minimum_amount(&env) {
+            return Err(BridgeError::InvalidAmount);
+        }
+        if referrer.as_ref() == Some(&source) {
+            return Err(BridgeError::InvalidReferrer);
+        }
+
+        let (_, fee, net_amount) =
+            calculate_effective_fee(&env, &source, &asset, gross_amount)?;
+        let referral_share = if referrer.is_some() {
+            calculate_fee(fee, read_referral_rate(&env))?
+        } else {
+            0
+        };
+        let loyalty_reward = if read_loyalty_token(&env).is_some()
+            && read_loyalty_reward_bps(&env) > 0
+            && net_amount >= read_loyalty_min_qualifying_amount(&env)
+        {
+            calculate_fee(net_amount, read_loyalty_reward_bps(&env))?
+        } else {
+            0
+        };
+
+        Ok(FundSimulation {
+            gross_amount,
+            fee,
+            referral_share,
+            loyalty_reward,
+            net_amount,
+        })
     }
 
     /// Returns the cumulative net amount of `asset` that has been delivered to
@@ -4827,8 +5431,16 @@ impl OnboardingBridge {
     /// Returns the fee tier that currently applies to `source`, based on their
     /// cumulative bridged volume.
     ///
-    /// If no tier matches, returns a synthetic default tier using the global
-    /// fee rate, covering the full volume range.
+    /// The returned `min_volume`/`max_volume` describe the matched tier's
+    /// boundaries (or the full range `[0, i128::MAX]` if no tier matches),
+    /// but `fee_bps` is the *effective* rate actually charged by the funding
+    /// paths — i.e. the tier's rate after the global fee floor and the
+    /// per-asset fee cap are applied, identical to what [`Self::query_effective_fee`]
+    /// would compute for this `source`/`asset` pair. The raw, unclamped tier
+    /// rate is never returned here, since a caller displaying this value as
+    /// "your fee" would otherwise see a number higher than what is actually
+    /// charged whenever the global rate or the asset's fee cap is lower than
+    /// the matched tier's own `fee_bps`.
     ///
     /// # Arguments
     ///
@@ -4844,11 +5456,20 @@ impl OnboardingBridge {
         asset: Address,
     ) -> Result<FeeTier, BridgeError> {
         check_initialized(&env)?;
-        Ok(find_current_tier(&env, &source, &asset).unwrap_or(FeeTier {
+        let global_fee_bps = read_fee_bps(&env);
+        let tier = find_current_tier(&env, &source, &asset).unwrap_or(FeeTier {
             min_volume: 0,
             max_volume: i128::MAX,
-            fee_bps: read_fee_bps(&env),
-        }))
+            fee_bps: global_fee_bps,
+        });
+        let tiered_fee_bps = get_tiered_fee_bps(&env, &source, &asset, global_fee_bps);
+        let cap = read_asset_fee_cap(&env, &asset);
+        let effective_fee_bps = tiered_fee_bps.min(cap);
+        Ok(FeeTier {
+            min_volume: tier.min_volume,
+            max_volume: tier.max_volume,
+            fee_bps: effective_fee_bps,
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -5001,6 +5622,15 @@ impl OnboardingBridge {
     /// * [`BridgeError::InvalidAddress`] — A strkey exceeds `MAX_STRKEY_LEN` (64) bytes.
     /// * [`BridgeError::InsufficientCrossChainReserve`] — The reserve cannot
     ///   cover the gross `amount`.
+    /// * [`BridgeError::CrosschainLimitNotConfigured`] — `asset` has no
+    ///   per-event and/or daily cross-chain payout cap configured; an admin
+    ///   must set both via `set_crosschain_max_per_event` and
+    ///   `set_crosschain_daily_limit` before this asset can be paid out
+    ///   cross-chain.
+    /// * [`BridgeError::CrosschainMaxPerEventExceeded`] — `amount` exceeds
+    ///   the asset's configured per-event cap.
+    /// * [`BridgeError::CrosschainDailyLimitExceeded`] — This call would push
+    ///   the asset's rolling 24-hour cross-chain payout total over its cap.
     ///
     /// # Events
     ///
@@ -5021,6 +5651,14 @@ impl OnboardingBridge {
     /// submitting the same signature twice only counts once toward the
     /// threshold; duplicates are rejected with
     /// [`BridgeError::DuplicateRelayerSignature`].
+    /// Every call is bounded by a per-event maximum and a rolling 24-hour
+    /// aggregate cap on this asset's total cross-chain payout volume (see
+    /// `set_crosschain_max_per_event` / `set_crosschain_daily_limit`), so a
+    /// compromised or colluding relayer quorum cannot empty an asset's
+    /// entire reserve in a single call or a short burst of calls. These caps
+    /// must be explicitly configured per asset — an asset with no cap set is
+    /// rejected rather than treated as unlimited. This does not add a
+    /// time-delay for large payouts; it only bounds their size and rate.
     pub fn fund_c_address_crosschain(
         env: Env,
         chain_id: u32,
@@ -5038,6 +5676,10 @@ impl OnboardingBridge {
         }
         check_access(&env, &target)?;
         check_asset_whitelisted(&env, &asset)?;
+        // Issue #1165: bound this path's exposure before doing any signature
+        // verification work — a quorum of valid relayer signatures alone
+        // previously had no limit beyond the reserve balance.
+        check_crosschain_payout_limits(&env, &asset, amount)?;
         let threshold = relayer_threshold(&env);
         if threshold == 0 || relayer_count(&env) == 0 {
             return Err(BridgeError::BelowThreshold);
@@ -5100,6 +5742,19 @@ impl OnboardingBridge {
                 return Err(BridgeError::DuplicateRelayerSignature);
             }
             seen.push_back(sig.pubkey.clone());
+            // Issue #1164 considered switching this to the host's
+            // `env.crypto().ed25519_verify`, which is metered (unlike this
+            // guest-side dalek call) and so would show up correctly in gas
+            // benchmarks. It is intentionally NOT used here: that host
+            // function panics on an invalid signature rather than returning
+            // a `Result` (see `soroban_sdk::crypto::Crypto::ed25519_verify`'s
+            // own "Panics" doc), which is exactly the unrecoverable-trap
+            // behavior issue #796 moved this contract away from. A single
+            // bad signature in `sigs` would abort the whole call with a
+            // generic host trap instead of this `MetaTxInvalidSignature`
+            // error. Benchmarking this call accurately therefore requires
+            // measuring the compiled contract WASM (see `benchmarks.rs`'s
+            // `register_bridge_wasm`), not switching verification backends.
             let verifying_key = VerifyingKey::from_bytes(&sig.pubkey.to_array())
                 .map_err(|_| BridgeError::MetaTxInvalidSignature)?;
             let signature = Signature::from_bytes(&sig.signature.to_array());
@@ -5326,6 +5981,8 @@ impl OnboardingBridge {
     /// Transfers `amount` from `source` into the contract immediately. The
     /// tokens remain locked until `release_time`, at which point `target` may
     /// call `claim_timelocked` to receive the net amount (after fee deduction).
+    /// This entry point releases the full amount in one claim; use
+    /// `fund_c_address_timelocked_with_vesting` for linear vesting.
     ///
     /// # Arguments
     ///
@@ -5345,10 +6002,7 @@ impl OnboardingBridge {
     ///
     /// # Vesting
     ///
-    /// The gross `amount` vests linearly between `cliff_time` (or the deposit
-    /// timestamp when `cliff_time == 0`) and `release_time`. `claim_timelocked`
-    /// may be called repeatedly to release the vested portion; the fee is
-    /// charged on each released portion.
+    /// The legacy entry point retains its one-time release behavior.
     ///
     /// # Authorization
     ///
@@ -5401,73 +6055,59 @@ impl OnboardingBridge {
         deadline: Option<u64>,
     ) -> Result<u64, BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
-        check_initialized(&env)?;
-        check_not_paused(&env)?;
-
-        if let Some(dl) = deadline {
-            if env.ledger().timestamp() > dl {
-                return Err(BridgeError::TransactionExpired);
-            }
-        }
-        if amount <= 0 || amount < read_minimum_amount(&env) {
-            return Err(BridgeError::InvalidAmount);
-        }
-        let now = env.ledger().timestamp();
-        if release_time <= now
-            || release_time > now.saturating_add(MAX_TIMELOCK_DELAY_SECONDS)
-            || (cliff_time > 0 && cliff_time > release_time)
-        {
-            return Err(BridgeError::InvalidReleaseTime);
-        }
-
-        check_access(&env, &target)?;
-        check_asset_whitelisted(&env, &asset)?;
-        check_daily_limit(&env, &source, &asset, amount)?;
-
-        source.require_auth();
-        consume_nonce(&env, &source, nonce)?;
-
-        let token_client = token::Client::new(&env, &asset);
-        token_client.transfer(&source, &env.current_contract_address(), &amount);
-
-        let id = next_timelock_id(&env);
-        save_timelock_entry(
+        fund_timelocked_inner(
             &env,
-            id,
-            &TimelockEntry {
-                source: source.clone(),
-                target: target.clone(),
-                asset: asset.clone(),
-                amount,
-                release_time,
-                cliff_time,
-                claimed_amount: 0,
-                claimed: false,
-                cancelled: false,
-            },
-        );
-        increment_locked_timelock(&env, &asset, amount)?;
-        increment_user_deposit(&env, &source, &asset, amount)?;
-        // Volume is credited at deposit time (when `source` is known and
-        // authorises the call) so the tier applies to the claim.
-        increment_source_bridged_volume(&env, &source, &asset, amount)?;
-        if source != target {
-            mint_loyalty_tokens(&env, &source, amount);
-        }
-        extend_instance_ttl(&env);
-
-        env.events().publish(
-            ("TimelockCreated", source, target),
-            (id, amount, asset, release_time, cliff_time),
-        );
-        Ok(id)
+            source,
+            target,
+            asset,
+            amount,
+            release_time,
+            cliff_time,
+            None,
+            nonce,
+            deadline,
+        )
     }
 
-    /// Claims a matured timelock entry, releasing the net tokens to `target`.
+    /// Creates a linear vesting entry whose gross amount vests between
+    /// `cliff_time` (or deposit time when zero) and `vesting_end`.
     ///
-    /// The effective fee at the time of claiming is deducted from `amount` and
-    /// the net is transferred to `target`. The timelock entry is marked
-    /// `claimed = true` to prevent double-claims.
+    /// Claims may begin at the vesting start, but cannot release more than has
+    /// vested. `release_time` remains the cancellation boundary; reclaim grace
+    /// starts at `vesting_end`.
+    pub fn fund_c_address_timelocked_with_vesting(
+        env: Env,
+        source: Address,
+        target: Address,
+        asset: Address,
+        amount: i128,
+        release_time: u64,
+        cliff_time: u64,
+        vesting_end: u64,
+        nonce: Option<u64>,
+        deadline: Option<u64>,
+    ) -> Result<u64, BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        fund_timelocked_inner(
+            &env,
+            source,
+            target,
+            asset,
+            amount,
+            release_time,
+            cliff_time,
+            Some(vesting_end),
+            nonce,
+            deadline,
+        )
+    }
+
+    /// Claims the newly vested portion of a timelock entry, releasing net
+    /// tokens to `target`.
+    ///
+    /// The effective fee at the time of claiming is deducted from the released
+    /// gross amount. Partial claims update `claimed_amount`; the entry is marked
+    /// `claimed = true` once its full amount has been released.
     ///
     /// # Arguments
     ///
@@ -5482,7 +6122,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::ContractPaused`] — Contract is paused and not deactivated.
     /// * [`BridgeError::TimelockNotFound`] — No entry exists for `id`.
-    /// * [`BridgeError::TimelockNotMatured`] — `release_time` has not passed yet.
+    /// * [`BridgeError::TimelockNotMatured`] — No newly vested amount is
+    ///   available to claim.
     /// * [`BridgeError::Unauthorized`] — The entry has already been claimed.
     ///
     /// # Events
@@ -5491,7 +6132,7 @@ impl OnboardingBridge {
     ///
     /// # Security Considerations
     ///
-    /// The `claimed` flag is persisted before the token transfer. Because
+    /// The updated claimed amount is persisted before the token transfer. Because
     /// Soroban execution is single-threaded within a ledger, this effectively
     /// prevents re-entrancy. The fee rate is the **current** global rate at
     /// claim time, which may differ from the rate at deposit time, reduced by
@@ -5500,44 +6141,27 @@ impl OnboardingBridge {
     /// timelock deposits are not stranded.
     pub fn claim_timelocked(env: Env, id: u64) -> Result<(), BridgeError> {
         let _guard = ReentrancyGuard::enter(&env)?;
+        claim_timelocked_inner(&env, id)
+    }
+
+    /// Claims several matured timelock entries atomically.
+    ///
+    /// At most `MAX_TIMELOCK_CLAIM_BATCH_SIZE` (25) IDs may be supplied. A
+    /// failure in any entry reverts the entire batch.
+    pub fn batch_claim_timelocked(env: Env, ids: Vec<u64>) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
-        check_recovery_allowed(&env)?;
-
-        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
-        if entry.claimed || entry.cancelled {
-            return Err(BridgeError::Unauthorized);
+        if ids.len() > MAX_TIMELOCK_CLAIM_BATCH_SIZE {
+            return Err(BridgeError::TimelockClaimBatchTooLarge);
         }
-        if env.ledger().timestamp() < entry.release_time {
-            return Err(BridgeError::TimelockNotMatured);
+        for id in ids.iter() {
+            claim_timelocked_inner(&env, id)?;
         }
-        entry.target.require_auth();
-
-        entry.claimed = true;
-        save_timelock_entry(&env, id, &entry);
-
-        let global_fee_bps = read_fee_bps(&env);
-        let tiered_fee_bps = get_tiered_fee_bps(&env, &entry.source, &entry.asset, global_fee_bps);
-        let effective_fee_bps = get_effective_fee_bps(&env, &entry.asset, tiered_fee_bps);
-        let fee = calculate_fee(entry.amount, effective_fee_bps)?;
-        let net_amount = safe_math::safe_sub(entry.amount, fee)?;
-
-        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
-        if net_amount > 0 {
-            let token_client = token::Client::new(&env, &entry.asset);
-            token_client.transfer(&env.current_contract_address(), &entry.target, &net_amount);
-        }
-        update_asset_counters(&env, &entry.asset, fee, net_amount)?;
-        extend_instance_ttl(&env);
-
-        env.events().publish(
-            ("TimelockClaimed", entry.target.clone()),
-            (id, net_amount, fee, entry.asset.clone()),
-        );
         Ok(())
     }
 
-    /// Cancels an unclaimed timelock entry before its `release_time` and
-    /// refunds the gross amount to `source`.
+    /// Cancels a timelock entry before its `release_time` and refunds the
+    /// remaining gross amount to `source`.
     ///
     /// # Arguments
     ///
@@ -5572,24 +6196,31 @@ impl OnboardingBridge {
             return Err(BridgeError::TimelockNotMatured);
         }
         entry.source.require_auth();
+        let refund_amount = safe_math::safe_sub(entry.amount, entry.claimed_amount)?;
 
         entry.cancelled = true;
         save_timelock_entry(&env, id, &entry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockVesting(id));
 
-        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
-        let token_client = token::Client::new(&env, &entry.asset);
-        token_client.transfer(&env.current_contract_address(), &entry.source, &entry.amount);
+        decrement_locked_timelock(&env, &entry.asset, refund_amount)?;
+        if refund_amount > 0 {
+            let token_client = token::Client::new(&env, &entry.asset);
+            token_client.transfer(&env.current_contract_address(), &entry.source, &refund_amount);
+        }
         extend_instance_ttl(&env);
 
         env.events().publish(
             ("TimelockCancelled", entry.source.clone()),
-            (id, entry.amount, entry.asset.clone()),
+            (id, refund_amount, entry.asset.clone()),
         );
         Ok(())
     }
 
-    /// Reclaims an unclaimed timelock entry after `release_time + RECLAIM_GRACE_SECONDS`,
-    /// refunding the gross amount to `source`.
+    /// Reclaims the remaining gross amount after the reclaim grace period.
+    /// For linear entries, the period starts at `vesting_end`; for legacy
+    /// entries, it starts at `release_time`.
     ///
     /// # Arguments
     ///
@@ -5619,25 +6250,32 @@ impl OnboardingBridge {
         if entry.claimed || entry.cancelled {
             return Err(BridgeError::Unauthorized);
         }
-        let reclaimable_at = entry
-            .release_time
+        let reclaimable_at = read_timelock_vesting(&env, id)
+            .map(|(_, end)| end)
+            .unwrap_or(entry.release_time)
             .saturating_add(RECLAIM_GRACE_SECONDS);
         if env.ledger().timestamp() < reclaimable_at {
             return Err(BridgeError::TimelockNotMatured);
         }
         entry.source.require_auth();
+        let refund_amount = safe_math::safe_sub(entry.amount, entry.claimed_amount)?;
 
         entry.cancelled = true;
         save_timelock_entry(&env, id, &entry);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TimelockVesting(id));
 
-        decrement_locked_timelock(&env, &entry.asset, entry.amount)?;
-        let token_client = token::Client::new(&env, &entry.asset);
-        token_client.transfer(&env.current_contract_address(), &entry.source, &entry.amount);
+        decrement_locked_timelock(&env, &entry.asset, refund_amount)?;
+        if refund_amount > 0 {
+            let token_client = token::Client::new(&env, &entry.asset);
+            token_client.transfer(&env.current_contract_address(), &entry.source, &refund_amount);
+        }
         extend_instance_ttl(&env);
 
         env.events().publish(
             ("TimelockReclaimed", entry.source.clone()),
-            (id, entry.amount, entry.asset.clone()),
+            (id, refund_amount, entry.asset.clone()),
         );
         Ok(())
     }
@@ -5791,7 +6429,11 @@ impl OnboardingBridge {
             return Err(BridgeError::TimelockNotFound);
         }
         let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
-        let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
+        let mut actual_ttl = extend_persistent_key(&env, &key, max_ttl);
+        let vesting_key = DataKey::TimelockVesting(id);
+        if env.storage().persistent().has(&vesting_key) {
+            actual_ttl = extend_persistent_key(&env, &vesting_key, max_ttl);
+        }
         env.events()
             .publish(("TimelockTtlExtended",), (id, actual_ttl));
         Ok(())
@@ -6045,6 +6687,41 @@ impl OnboardingBridge {
         ))
     }
 
+    /// Returns contract-wide settings that are also available through
+    /// individual configuration queries. Asset- and address-scoped settings
+    /// remain available through their parameterized query methods.
+    pub fn query_config(env: Env) -> Result<ConfigSnapshot, BridgeError> {
+        check_initialized(&env)?;
+        let fee_tiers = read_fee_tiers(&env).unwrap_or_else(|| {
+            let mut tiers = Vec::new(&env);
+            tiers.push_back(FeeTier {
+                min_volume: 0,
+                max_volume: i128::MAX,
+                fee_bps: read_fee_bps(&env),
+            });
+            tiers
+        });
+
+        Ok(ConfigSnapshot {
+            fee_bps: read_fee_bps(&env),
+            referral_rate_bps: read_referral_rate(&env),
+            minimum_amount: read_minimum_amount(&env),
+            max_withdraw_per_tx: read_max_withdraw_per_tx(&env),
+            max_withdraw_per_window: read_max_withdraw_per_window(&env),
+            max_instance_ttl: read_max_instance_ttl(&env),
+            max_persistent_ttl: read_max_persistent_ttl(&env),
+            max_allowed_ttl: MAX_ALLOWED_TTL,
+            critical_entry_ttl_threshold: CRITICAL_ENTRY_TTL_THRESHOLD,
+            relayer_threshold: relayer_threshold(&env),
+            fee_tiers,
+            loyalty_token: read_loyalty_token(&env),
+            loyalty_reward_bps: read_loyalty_reward_bps(&env),
+            loyalty_min_qualifying_amount: read_loyalty_min_qualifying_amount(&env),
+            paused: read_paused(&env),
+            allowlist_mode: allowlist_mode(&env),
+        })
+    }
+
     // -----------------------------------------------------------------------
     // Auth-entry replay protection (issue #95)
     // -----------------------------------------------------------------------
@@ -6219,6 +6896,8 @@ impl OnboardingBridge {
     /// * [`BridgeError::NotInitialized`] — Contract not yet initialised.
     /// * [`BridgeError::ContractPaused`] — Contract is paused.
     /// * [`BridgeError::TransactionExpired`] — `deadline` is in the past.
+    /// * [`BridgeError::DeadlineTooSoon`] — `deadline` does not leave enough
+    ///   time for `COMMIT_REVEAL_MIN_DELAY_LEDGERS` to elapse before it passes.
     /// * [`BridgeError::AddressBlocked`] — `target` is on the blocklist.
     /// * [`BridgeError::AddressNotAllowlisted`] — Allowlist mode on and `target`
     ///   is not allowlisted.
@@ -6240,6 +6919,17 @@ impl OnboardingBridge {
         check_not_paused(&env)?;
         if env.ledger().timestamp() >= deadline {
             return Err(BridgeError::TransactionExpired);
+        }
+        // reveal_fund additionally requires COMMIT_REVEAL_MIN_DELAY_LEDGERS to
+        // elapse before it will accept a reveal. A deadline that doesn't leave
+        // room for that delay would create a commitment that can never be
+        // revealed: every attempt fails CommitmentNotMatured until the
+        // deadline passes, then immediately starts failing CommitmentExpired.
+        // Reject such deadlines up front instead.
+        let min_reveal_window =
+            (COMMIT_REVEAL_MIN_DELAY_LEDGERS as u64).saturating_mul(APPROX_LEDGER_CLOSE_TIME_SECS);
+        if deadline < env.ledger().timestamp().saturating_add(min_reveal_window) {
+            return Err(BridgeError::DeadlineTooSoon);
         }
         check_access(&env, &target)?;
         check_asset_whitelisted(&env, &asset)?;
@@ -6895,6 +7585,10 @@ impl OnboardingBridge {
 
         let payload_hash: BytesN<32> = env.crypto().sha256(&payload).into();
 
+        // See the matching comment in `fund_c_address_crosschain`: this stays
+        // on guest-side dalek rather than the host's `ed25519_verify`
+        // intentionally, because that host function panics on an invalid
+        // signature instead of returning a `Result` (issue #1164 /  #796).
         let verifying_key = VerifyingKey::from_bytes(&pubkey.to_array())
             .map_err(|_| BridgeError::MetaTxInvalidSignature)?;
         let signature = Signature::from_bytes(&signature.to_array());

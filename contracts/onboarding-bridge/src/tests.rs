@@ -54,6 +54,74 @@ fn check_balance(env: &Env, token_id: &Address, addr: &Address) -> i128 {
     token.balance(addr)
 }
 
+#[test]
+fn test_query_config_matches_individual_queries() {
+    let env = Env::default();
+    let (admin, _user, fee_collector) = create_test_users(&env);
+    let (bridge_id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &125u32, &None);
+
+    let snapshot = bridge.query_config();
+    let (max_instance_ttl, max_persistent_ttl, max_allowed_ttl, critical_threshold) =
+        bridge.query_ttl_config();
+
+    assert_eq!(snapshot.fee_bps, bridge.query_fee_bps());
+    assert_eq!(snapshot.referral_rate_bps, bridge.query_referral_rate());
+    assert_eq!(snapshot.minimum_amount, bridge.query_minimum_amount());
+    assert_eq!(
+        snapshot.max_withdraw_per_tx,
+        bridge.query_max_withdraw_per_tx()
+    );
+    assert_eq!(
+        snapshot.max_withdraw_per_window,
+        bridge.query_max_withdraw_per_window()
+    );
+    assert_eq!(snapshot.max_instance_ttl, max_instance_ttl);
+    assert_eq!(snapshot.max_persistent_ttl, max_persistent_ttl);
+    assert_eq!(snapshot.max_allowed_ttl, max_allowed_ttl);
+    assert_eq!(snapshot.critical_entry_ttl_threshold, critical_threshold);
+    assert_eq!(snapshot.relayer_threshold, bridge.query_relayer_threshold());
+    assert_eq!(snapshot.fee_tiers, bridge.query_fee_tiers());
+    assert_eq!(snapshot.paused, bridge.query_is_paused());
+    assert_eq!(snapshot.allowlist_mode, bridge.query_allowlist_mode());
+}
+
+#[test]
+fn test_query_simulate_fund_includes_capped_fee_referral_and_loyalty() {
+    let env = Env::default();
+    let (admin, source, fee_collector) = create_test_users(&env);
+    let (bridge_id, asset) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    bridge.initialize(&admin, &fee_collector, &200u32, &None);
+
+    let mut tiers = Vec::new(&env);
+    tiers.push_back(FeeTier {
+        min_volume: 0,
+        max_volume: i128::MAX,
+        fee_bps: 150,
+    });
+    bridge.set_fee_tiers(&tiers, &None);
+    bridge.set_asset_fee_cap(&asset, &100u32, &None);
+    bridge.set_referral_rate(&2_500u32, &None);
+    bridge.set_loyalty_token(&asset, &100u32, &0i128, &None);
+
+    let simulation = bridge.query_simulate_fund(
+        &source,
+        &asset,
+        &100_000i128,
+        &Some(Address::generate(&env)),
+    );
+
+    assert_eq!(simulation.gross_amount, 100_000);
+    assert_eq!(simulation.fee, 1_000);
+    assert_eq!(simulation.referral_share, 250);
+    assert_eq!(simulation.loyalty_reward, 990);
+    assert_eq!(simulation.net_amount, 99_000);
+    assert_eq!(bridge.query_accrued_fees(&asset), 0);
+    assert_eq!(bridge.query_total_bridged(&asset), 0);
+}
+
 /// Advances the ledger's timestamp to `timestamp`.
 ///
 /// soroban-sdk 22 mutates ledger state through `testutils::Ledger` trait
@@ -4291,6 +4359,174 @@ mod timelocked_tests {
         );
 
         assert_eq!(check_balance(&env, &loyalty_token_id, &user), 4i128);
+    }
+
+    #[test]
+    fn test_batch_claim_timelocked_reverts_all_entries_on_failure() {
+        let env = Env::default();
+        env.ledger().set_timestamp(7_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &target,
+            &token_id,
+            &500i128,
+            &7_010u64,
+            &0u64,
+            &None,
+            &None,
+        );
+        advance_ledger_time(&env, 7_011);
+
+        let mut ids = Vec::new(&env);
+        ids.push_back(id);
+        ids.push_back(999_999u64);
+        assert_eq!(
+            bridge.try_batch_claim_timelocked(&ids),
+            Err(Ok(BridgeError::TimelockNotFound))
+        );
+        assert!(!bridge.query_timelocked(&id).claimed);
+        assert_eq!(check_balance(&env, &token_id, &target), 0);
+    }
+
+    #[test]
+    fn test_batch_claim_timelocked_claims_all_entries() {
+        let env = Env::default();
+        env.ledger().set_timestamp(8_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target_a = Address::generate(&env);
+        let target_b = Address::generate(&env);
+        let mut ids = Vec::new(&env);
+        for target in [&target_a, &target_b] {
+            ids.push_back(bridge.fund_c_address_timelocked(
+                &user,
+                target,
+                &token_id,
+                &500i128,
+                &8_010u64,
+                &0u64,
+                &None,
+                &None,
+            ));
+        }
+        advance_ledger_time(&env, 8_011);
+
+        bridge.batch_claim_timelocked(&ids);
+
+        assert_eq!(check_balance(&env, &token_id, &target_a), 495);
+        assert_eq!(check_balance(&env, &token_id, &target_b), 495);
+    }
+
+    #[test]
+    fn test_batch_claim_timelocked_enforces_its_limit() {
+        let env = Env::default();
+        let (bridge, _user, _token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let mut ids = Vec::new(&env);
+        for _ in 0..=25 {
+            ids.push_back(0u64);
+        }
+
+        assert_eq!(
+            bridge.try_batch_claim_timelocked(&ids),
+            Err(Ok(BridgeError::TimelockClaimBatchTooLarge))
+        );
+    }
+
+    #[test]
+    fn test_linear_vesting_releases_only_vested_amount_and_drains_finally() {
+        let env = Env::default();
+        env.ledger().set_timestamp(9_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked_with_vesting(
+            &user,
+            &target,
+            &token_id,
+            &1_000i128,
+            &9_010u64,
+            &0u64,
+            &9_020u64,
+            &None,
+            &None,
+        );
+
+        advance_ledger_time(&env, 9_010);
+        bridge.claim_timelocked(&id);
+        let halfway = bridge.query_timelocked(&id);
+        assert_eq!(halfway.claimed_amount, 500);
+        assert!(!halfway.claimed);
+        assert_eq!(check_balance(&env, &token_id, &target), 495);
+
+        advance_ledger_time(&env, 9_020);
+        bridge.claim_timelocked(&id);
+        let completed = bridge.query_timelocked(&id);
+        assert_eq!(completed.claimed_amount, 1_000);
+        assert!(completed.claimed);
+        assert_eq!(check_balance(&env, &token_id, &target), 990);
+        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0);
+    }
+
+    #[test]
+    fn test_cancel_vested_timelock_refunds_only_unclaimed_amount() {
+        let env = Env::default();
+        env.ledger().set_timestamp(10_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked_with_vesting(
+            &user,
+            &target,
+            &token_id,
+            &1_000i128,
+            &10_015u64,
+            &0u64,
+            &10_020u64,
+            &None,
+            &None,
+        );
+
+        advance_ledger_time(&env, 10_010);
+        bridge.claim_timelocked(&id);
+        advance_ledger_time(&env, 10_012);
+        bridge.cancel_timelocked(&id);
+
+        let entry = bridge.query_timelocked(&id);
+        assert_eq!(entry.claimed_amount, 500);
+        assert!(entry.cancelled);
+        assert_eq!(check_balance(&env, &token_id, &user), 9_500);
+        assert_eq!(check_balance(&env, &token_id, &target), 495);
+        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0);
+    }
+
+    #[test]
+    fn test_reclaim_vested_timelock_refunds_only_unclaimed_amount() {
+        let env = Env::default();
+        env.ledger().set_timestamp(11_000);
+        let (bridge, user, token_id, _fee_collector, _admin) = setup_timelocked(&env);
+        let target = Address::generate(&env);
+        let release_time = 11_010u64;
+        let id = bridge.fund_c_address_timelocked_with_vesting(
+            &user,
+            &target,
+            &token_id,
+            &1_000i128,
+            &release_time,
+            &0u64,
+            &11_020u64,
+            &None,
+            &None,
+        );
+
+        advance_ledger_time(&env, 11_015);
+        bridge.claim_timelocked(&id);
+        advance_ledger_time(&env, 11_020 + 365 * 86_400);
+        bridge.reclaim_timelocked(&id);
+
+        let entry = bridge.query_timelocked(&id);
+        assert_eq!(entry.claimed_amount, 750);
+        assert!(entry.cancelled);
+        assert_eq!(check_balance(&env, &token_id, &user), 9_250);
+        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0);
     }
 }
 

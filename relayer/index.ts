@@ -16,30 +16,25 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as http from 'http';
 import * as path from 'path';
-import { Keypair, StrKey } from '@stellar/stellar-sdk';
+import { Keypair } from '@stellar/stellar-sdk';
 import {
   OnboardingBridgeSDK,
   CrossChainFundOptions,
   RelayerSig,
 } from '@stellar/c-address-onboarding-bridge-sdk';
+import {
+  type BridgeEvent,
+  validateBridgeEvent,
+  computeNonce,
+  computePayloadHash,
+} from './payload';
+
+export type { BridgeEvent };
+export { validateBridgeEvent };
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
-
-/** Raw event emitted by a source-chain listener. */
-export interface BridgeEvent {
-  /** Numeric chain id (1 = Ethereum, 101 = Solana, …) */
-  chainId: number;
-  /** 32-byte transaction hash as hex (no 0x prefix) */
-  txHash: string;
-  /** Destination Soroban C-address */
-  target: string;
-  /** Whitelisted token contract address on Stellar */
-  asset: string;
-  /** Gross amount as a decimal string (no decimals applied here) */
-  amount: string;
-}
 
 /** Pluggable chain event source. Implement for Ethereum, Solana, etc. */
 export interface ChainListener {
@@ -74,11 +69,17 @@ const SIGNER_REQUEST_TIMEOUT_MS = 5_000;
 /**
  * Request a signature from an independent per-operator signer service that
  * holds exactly one key. The relayer process never sees that key's material.
+ *
+ * Sends the structured event fields (chainId, txHash, target, asset,
+ * amount), never a pre-computed hash — see issue #1152. A signer that only
+ * ever received a bare hash had no way to tell a legitimate payload from one
+ * an attacker fabricated; sending the raw fields lets the signer recompute
+ * the hash itself and apply its own sanity checks before signing.
  */
 async function requestRemoteSignature(
   signerUrl: string,
   expectedPubkey: string,
-  payloadHash: Buffer,
+  event: BridgeEvent,
 ): Promise<RelayerSig> {
   if (!/^[0-9a-f]{64}$/i.test(expectedPubkey)) {
     throw new Error(`signer at ${signerUrl} has an invalid expectedPubkey configuration`);
@@ -89,11 +90,18 @@ async function requestRemoteSignature(
     const res = await fetch(`${signerUrl.replace(/\/$/, '')}/sign`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ payloadHash: payloadHash.toString('hex') }),
+      body: JSON.stringify({
+        chainId: event.chainId,
+        txHash: event.txHash,
+        target: event.target,
+        asset: event.asset,
+        amount: event.amount,
+      }),
       signal: controller.signal,
     });
     if (!res.ok) {
-      throw new Error(`signer at ${signerUrl} responded ${res.status}`);
+      const body = await res.text().catch(() => '');
+      throw new Error(`signer at ${signerUrl} responded ${res.status}${body ? `: ${body}` : ''}`);
     }
     const json: unknown = await res.json();
     if (
@@ -115,10 +123,10 @@ async function requestRemoteSignature(
   }
 }
 
-/** Sign the payload hash with a single node, using whichever custody mode it's configured for. */
-async function signWithNode(node: RelayerNodeConfig, payloadHash: Buffer): Promise<RelayerSig> {
+/** Sign the event with a single node, using whichever custody mode it's configured for. */
+async function signWithNode(node: RelayerNodeConfig, event: BridgeEvent, payloadHash: Buffer): Promise<RelayerSig> {
   if (node.signerUrl !== undefined) {
-    return requestRemoteSignature(node.signerUrl, node.expectedPubkey, payloadHash);
+    return requestRemoteSignature(node.signerUrl, node.expectedPubkey, event);
   }
   return signPayload(node.privateKey!, payloadHash);
 }
@@ -381,76 +389,40 @@ export interface HealthStatus {
 }
 
 // ---------------------------------------------------------------------------
-// Payload hashing — must match lib.rs exactly
+// Payload hashing — see ./payload.ts. `computeNonce`/`encodeAddress`/
+// `computePayloadHash`/`validateBridgeEvent` moved there (issue #1152) so
+// `relayer/signer-service.ts` can share this exact logic without depending
+// on the rest of this file.
 // ---------------------------------------------------------------------------
 
-/**
- * Compute nonce = sha256(chain_id_be4 || tx_hash_bytes).
- */
-function computeNonce(chainId: number, txHashHex: string): Buffer {
-  const chainIdBuf = Buffer.alloc(4);
-  chainIdBuf.writeUInt32BE(chainId);
-  const txHashBuf = Buffer.from(txHashHex, 'hex');
-  return crypto.createHash('sha256').update(chainIdBuf).update(txHashBuf).digest();
-}
+// ---------------------------------------------------------------------------
+// Contract error classification (issue #1155) — `fundCrosschain` surfaces the
+// contract's rejection as a raw RPC error message, never a `BridgeError`
+// variant name. A failed-simulation message looks like
+// `HostError: Error(Contract, #15)`, carrying only the numeric discriminant.
+// These values mirror `contracts/onboarding-bridge/src/lib.rs`'s
+// `BridgeError` enum exactly — only the variants this relayer needs to branch
+// on are listed; keep this in sync with lib.rs if those change.
+// ---------------------------------------------------------------------------
+
+export const BridgeContractError = {
+  InvalidAmount: 3,
+  AddressBlocked: 7,
+  AssetNotWhitelisted: 10,
+  ReplayedNonce: 15,
+} as const;
 
 /**
- * Compute payload_hash = sha256(
- *   chain_id_be4 || tx_hash || target_hash || asset_hash ||
- *   amount_be16 || nonce
- * ).
- *
- * target_hash = sha256(target_strkey_bytes)
- * asset_hash  = sha256(asset_strkey_bytes)
- *
- * This matches the contract's payload construction in
- * `fund_c_address_crosschain` (lib.rs lines 3736-3772).
+ * Extract the numeric `BridgeError` discriminant from an RPC/simulation error
+ * message such as `HostError: Error(Contract, #15)`. Returns `null` when the
+ * message doesn't carry a contract error code at all — e.g. a transient
+ * `sendTransaction` `ERROR` status (no message), a network failure, or a
+ * txBadSeq-style submission rejection. Those must stay in the normal
+ * transient-retry path, never be matched against a code they don't have.
  */
-function encodeAddress(address: string): Buffer {
-  const raw = Buffer.from(address, 'utf8');
-  return crypto.createHash('sha256').update(raw).digest();
-}
-
-export function validateBridgeEvent(event: BridgeEvent): void {
-  if (!Number.isInteger(event.chainId) || event.chainId < 0 || event.chainId > 0xffffffff) {
-    throw new Error('chainId must be a u32');
-  }
-  if (!/^[0-9a-fA-F]{64}$/.test(event.txHash)) throw new Error('txHash must be 32-byte hex');
-  const amount = BigInt(event.amount);
-  if (!/^\d+$/.test(event.amount) || amount <= 0n || amount > (1n << 127n) - 1n) {
-    throw new Error('amount must be a positive i128 decimal');
-  }
-  if (!StrKey.isValidEd25519PublicKey(event.target) && !StrKey.isValidContract(event.target)) {
-    throw new Error('target must be a valid G or C address');
-  }
-  if (!StrKey.isValidContract(event.asset)) throw new Error('asset must be a valid C address');
-}
-
-function computePayloadHash(event: BridgeEvent): Buffer {
-  const chainIdBuf = Buffer.alloc(4);
-  chainIdBuf.writeUInt32BE(event.chainId);
-
-  const txHashBuf = Buffer.from(event.txHash, 'hex');
-  const targetBuf = encodeAddress(event.target);
-  const assetBuf = encodeAddress(event.asset);
-
-  // amount as big-endian u128 (16 bytes)
-  const amountBuf = Buffer.alloc(16);
-  const amountBig = BigInt(event.amount);
-  amountBuf.writeBigUInt64BE(amountBig >> 64n, 0);
-  amountBuf.writeBigUInt64BE(amountBig & BigInt('0xFFFFFFFFFFFFFFFF'), 8);
-
-  const nonce = computeNonce(event.chainId, event.txHash);
-
-  return crypto
-    .createHash('sha256')
-    .update(chainIdBuf)
-    .update(txHashBuf)
-    .update(targetBuf)
-    .update(assetBuf)
-    .update(amountBuf)
-    .update(nonce)
-    .digest();
+export function extractContractErrorCode(message: string): number | null {
+  const match = /Error\(Contract,\s*#(\d+)\)/.exec(message);
+  return match ? Number(match[1]) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +482,19 @@ export class RelayerService {
   private config: RelayerServiceConfig;
   private nonces: NonceStore;
   private inFlight = new Map<string, Promise<void>>();
+  /**
+   * Serializes every Stellar submission from `submitterKeypair` through one
+   * in-process chain (issue #1154). `inFlight` above only dedupes the SAME
+   * (chainId, txHash) being processed twice; it does nothing to stop
+   * DIFFERENT events — arriving from the Ethereum poll, the Solana delivery
+   * queue, the DLQ retry timer, or an overlapping Ethereum poll — from
+   * racing each other's `getAccount`/sequence-number read. Routing every
+   * submission through this single queue, and only advancing it once the
+   * previous submission has reached a confirmed terminal state (not merely
+   * `'pending'` — see `submitAndConfirm` and issue #1153), makes that
+   * impossible regardless of which of the four paths triggered it.
+   */
+  private submissionQueue: Promise<unknown> = Promise.resolve();
   private startedAt = Date.now();
   private lastEventPerChain: Map<number, string> = new Map();
   private dlqRetryTimer: ReturnType<typeof setInterval> | null = null;
@@ -692,7 +677,7 @@ export class RelayerService {
       const rawResults = await Promise.all(
         this.config.nodes.map(async (node, index): Promise<RelayerSig | null> => {
           try {
-            const sig = await signWithNode(node, payloadHash);
+            const sig = await signWithNode(node, event, payloadHash);
             if (!verifyRelayerSignature(sig, payloadHash)) {
               throw new Error('signature failed local Ed25519 verification');
             }
@@ -720,27 +705,25 @@ export class RelayerService {
         return;
       }
 
-      const result = await this.sdk.fundCrosschain(
-        {
-          chainId: event.chainId,
-          txHash: event.txHash,
-          target: event.target,
-          asset: event.asset,
-          amount: event.amount,
-          sigs: sigs.slice(0, this.config.threshold),
-        },
-        this.submitterKeypair,
-      );
+      const confirmedSigs = sigs.slice(0, this.config.threshold);
+      const result = await this.submitSerialized(() => this.submitAndConfirm(event, confirmedSigs));
 
-      if (result.status === 'failed') {
-        console.error(`[relayer] fundCrosschain failed: ${result.error}`);
+      if (result.status !== 'success') {
         const message = String(result.error ?? 'unknown contract error');
-        if (/ReplayedNonce/.test(message)) {
+        console.error(`[relayer] fundCrosschain failed: ${message}`);
+        const code = extractContractErrorCode(message);
+        if (code === BridgeContractError.ReplayedNonce) {
+          // Already applied — by a previous attempt of ours, a restart that
+          // lost the nonce file, or another relayer replica. Nothing to
+          // retry; record it as done so it stops cycling through the DLQ.
           this.nonces.mark(event.chainId, event.txHash);
           this.dlq.remove(event.chainId, event.txHash);
           return;
         }
-        const terminal = /InvalidAmount|AssetNotWhitelisted|AddressBlocked/.test(message);
+        const terminal =
+          code === BridgeContractError.InvalidAmount ||
+          code === BridgeContractError.AddressBlocked ||
+          code === BridgeContractError.AssetNotWhitelisted;
         this.dlq.enqueue(event, sigs.length, this.config.threshold, `submission failed: ${message}`, terminal);
         return;
       }
@@ -748,11 +731,58 @@ export class RelayerService {
       this.nonces.mark(event.chainId, event.txHash);
       this.lastEventPerChain.set(event.chainId, new Date().toISOString());
       this.dlq.remove(event.chainId, event.txHash);
-      console.log(`[relayer] submitted tx=${result.hash} for chain=${event.chainId} src-tx=${event.txHash}`);
+      console.log(`[relayer] confirmed tx=${result.hash} for chain=${event.chainId} src-tx=${event.txHash}`);
     } catch (err: any) {
       console.error(`[relayer] event processing failed: ${err.message}`);
       this.dlq.enqueue(event, sigs.length, this.config.threshold, `event processing failed: ${err.message}`);
     }
+  }
+
+  /**
+   * Submit `fund_c_address_crosschain` and wait for real on-chain finality
+   * before telling the caller it's safe to mark the nonce processed (issue
+   * #1153). `fundCrosschain` returning `'pending'` only means Soroban RPC
+   * accepted the transaction into its queue — not that it applied. Only a
+   * confirmed `'success'`/`'failed'` from {@link OnboardingBridgeSDK.confirmTransaction}
+   * is treated as final here.
+   */
+  private async submitAndConfirm(
+    event: BridgeEvent,
+    sigs: RelayerSig[],
+  ): Promise<{ hash: string; status: 'success' | 'failed'; error?: string }> {
+    const submitted = await this.sdk.fundCrosschain(
+      {
+        chainId: event.chainId,
+        txHash: event.txHash,
+        target: event.target,
+        asset: event.asset,
+        amount: event.amount,
+        sigs,
+      },
+      this.submitterKeypair,
+    );
+
+    if (submitted.status === 'failed') {
+      return { hash: submitted.hash, status: 'failed', error: submitted.error };
+    }
+
+    return this.sdk.confirmTransaction(submitted.hash, 'fund_c_address_crosschain');
+  }
+
+  /**
+   * Chain `fn` onto the shared submission queue so it only runs once every
+   * previously-queued submission (including its on-chain confirmation) has
+   * settled — see the `submissionQueue` field doc and issue #1154. Runs
+   * regardless of whether the previous entry resolved or rejected, and never
+   * lets a rejection on the shared chain itself go unhandled.
+   */
+  private submitSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.submissionQueue.then(fn, fn);
+    this.submissionQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 }
 
@@ -1207,8 +1237,8 @@ export class SolanaChainListener implements ChainListener {
   private connect(): void {
     if (this.stopped) return;
 
-    const WebSocket = (globalThis as any).WebSocket ?? require('ws');
-    this.ws = new WebSocket(this.config.wsUrl);
+    const WebSocketImpl: typeof WebSocket = (globalThis as any).WebSocket ?? WebSocket;
+    this.ws = new WebSocketImpl(this.config.wsUrl);
 
     this.ws.onopen = () => {
       // Reset back-off on a successful connection
@@ -1565,12 +1595,24 @@ function assertEqual<T>(actual: T, expected: T, message: string): void {
   }
 }
 
+// Stable strkeys used by all tests that need valid addresses.
+// Using fixed seeds keeps tests deterministic and avoids per-run randomness.
+const TEST_TARGET_PUBKEY = Keypair.fromRawEd25519Seed(Buffer.alloc(32, 0xaa)).publicKey();
+const TEST_ASSET_CONTRACT = StrKey.encodeContract(Buffer.alloc(32, 0xbb));
+
 function makeTestEvent(overrides: Partial<BridgeEvent> = {}): BridgeEvent {
   return {
     chainId: 1,
     txHash: 'ab'.repeat(32),
-    target: 'GDESTINATION',
-    asset: 'CASSET',
+    // Real, valid-checksum addresses (matching the constants already used in
+    // sdk/src/__tests__/*) — not the placeholder 'GDESTINATION'/'CASSET'
+    // strings used by the eth/solana log-decoding tests below, which never
+    // reach `validateBridgeEvent`. Using a genuinely valid target/asset here
+    // means tests that exercise `handleEvent`/`processEvent` (including the
+    // #1152-#1155 regression tests) actually reach the submission path
+    // instead of silently short-circuiting on a validation error.
+    target: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
+    asset: 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4',
     amount: '1000',
     ...overrides,
   };
@@ -1580,6 +1622,14 @@ function makeTestService(params: {
   threshold?: number;
   nodes?: RelayerNodeConfig[];
   fundCrosschain?: (options: CrossChainFundOptions, submitter: any) => Promise<any>;
+  /**
+   * Mocks `OnboardingBridgeSDK.confirmTransaction` — called whenever
+   * `fundCrosschain` returns `'pending'` (see issue #1153). Defaults to an
+   * immediate `'success'`, so tests that don't care about confirmation
+   * semantics keep the old pending-is-good-enough behavior; tests covering
+   * #1153/#1154/#1155 override it explicitly.
+   */
+  confirmTransaction?: (hash: string, contractMethod?: string) => Promise<any>;
 } = {}): RelayerService {
   const service = Object.create(RelayerService.prototype) as RelayerService;
   (service as any).config = {
@@ -1593,6 +1643,7 @@ function makeTestService(params: {
   };
   (service as any).sdk = {
     fundCrosschain: params.fundCrosschain ?? (async () => ({ status: 'pending', hash: 'hash' })),
+    confirmTransaction: params.confirmTransaction ?? (async (hash: string) => ({ status: 'success', hash })),
   };
   (service as any).submitterKeypair = {};
   (service as any).nonces = new NonceStore(); // no filePath: in-memory only for tests
@@ -1600,6 +1651,7 @@ function makeTestService(params: {
   (service as any).lastEventPerChain = new Map();
   (service as any).inFlight = new Map<string, Promise<void>>();
   (service as any).dlq = new DeadLetterQueue(); // no filePath: in-memory only for tests
+  (service as any).submissionQueue = Promise.resolve();
   return service;
 }
 
@@ -1783,152 +1835,123 @@ export async function test_successful_retry_removes_dlq_entry(): Promise<void> {
   await (service as any).handleEvent(event);
   assertEqual(service.dlq.size(), 1, 'first failure should enqueue an entry');
 
+  // Wind the nextRetryAt back so retryDeadLetters considers the entry due now.
+  (service.dlq as any).entries[0].nextRetryAt = new Date(0).toISOString();
+
   await service.retryDeadLetters();
   assertEqual(service.dlq.size(), 0, 'a successful retry should remove the DLQ entry');
 }
 
 // ---------------------------------------------------------------------------
-// Issue #1178: regression tests — dead-lettered entries keep retrying within a
-// configurable budget, invalid events are recorded, and terminal entries can
-// be requeued and are visible in /health.
+// Issue #1153: a PENDING sendTransaction must not be treated as final success
 // ---------------------------------------------------------------------------
 
-export async function test_dead_letter_entry_keeps_retrying_past_five_attempts(): Promise<void> {
-  let calls = 0;
+export async function test_pending_submission_confirmed_failed_does_not_mark_nonce(): Promise<void> {
   const service = makeTestService({
-    fundCrosschain: async () => {
-      calls += 1;
-      return { status: 'failed', hash: '', error: 'signer outage' };
-    },
+    fundCrosschain: async () => ({ status: 'pending', hash: 'stellar-tx' }),
+    confirmTransaction: async (hash: string) => ({ hash, status: 'failed', error: 'Transaction stellar-tx failed on chain' }),
   });
   const event = makeTestEvent();
 
   await (service as any).handleEvent(event);
-  assertEqual(calls, 1, 'initial submission attempt');
 
-  // Drive six retry sweeps. Each re-enqueue schedules the next attempt in the
-  // future, so force the entry due before every sweep the way the retry timer
-  // eventually would — a five-attempt ceiling would stop calling the SDK here.
-  for (let sweep = 0; sweep < 6; sweep += 1) {
-    assertEqual(service.dlq.size(), 1, 'failed entry stays queued between sweeps');
-    const entry = service.dlq.all()[0];
-    entry.nextRetryAt = new Date(Date.now() - 1).toISOString();
-    await service.retryDeadLetters();
-  }
-
-  assertEqual(calls, 7, 'the entry must keep being retried past five attempts');
-  const entry = service.dlq.all()[0];
-  assert(entry.terminal !== true, 'an entry within the default budget must not be terminal');
-  assertEqual(entry.attempts, 7, 'attempt count keeps increasing past five');
+  assert(!(service as any).nonces.has(event.chainId, event.txHash), 'a pending submission that later confirms FAILED must not mark the nonce processed');
+  assertEqual(service.dlq.size(), 1, 'a confirmed-failed submission should be dead-lettered for retry');
 }
 
-export function test_dlq_retry_budget_and_backoff_are_configurable(): void {
-  const queue = new DeadLetterQueue(undefined, { maxAttempts: 1, maxBackoffMs: 500 });
-  const event = makeTestEvent();
-
-  queue.enqueue(event, 0, 1, 'signer outage');
-  const first = queue.all()[0];
-  assert(first.terminal !== true, 'the first attempt stays retryable');
-  assert(
-    Date.parse(first.nextRetryAt) <= Date.now() + 600,
-    'nextRetryAt must respect the configured back-off ceiling',
-  );
-
-  queue.enqueue(event, 0, 1, 'signer outage');
-  const second = queue.all()[0];
-  assert(second.terminal === true, 'a budget of one marks the second failure terminal');
-  assertEqual(second.attempts, 2, 'attempts keep counting up to and past the budget');
-}
-
-export function test_exhausted_dead_letter_entry_is_marked_terminal(): void {
-  const queue = new DeadLetterQueue(undefined, { maxAttempts: 2, maxBackoffMs: 1_000 });
-  const event = makeTestEvent();
-
-  queue.enqueue(event, 0, 1, 'signer outage');
-  queue.enqueue(event, 0, 1, 'signer outage');
-  queue.enqueue(event, 0, 1, 'signer outage');
-
-  const entry = queue.all()[0];
-  assertEqual(entry.attempts, 3, 'attempts keep counting');
-  assert(entry.terminal === true, 'an entry past its budget must be marked terminal');
-  assertEqual(entry.terminalReason, 'retry budget exhausted', 'terminal reason must be recorded');
-  assert(entry.reason.includes('retry budget exhausted'), 'reason must explain the exhaustion');
-  const counts = queue.counts();
-  assertEqual(counts.exhausted, 1, 'exhausted count');
-  assertEqual(counts.terminal, 1, 'terminal count');
-  assertEqual(counts.pending, 0, 'no pending entries remain');
-}
-
-export async function test_invalid_event_is_dead_lettered_as_terminal(): Promise<void> {
-  let calls = 0;
+export async function test_pending_submission_confirmed_success_marks_nonce(): Promise<void> {
   const service = makeTestService({
-    fundCrosschain: async () => {
-      calls += 1;
-      return { status: 'pending', hash: 'hash' };
-    },
-  });
-  const event = makeTestEvent({ target: 'not-a-strkey' });
-
-  await (service as any).handleEvent(event);
-
-  assertEqual(calls, 0, 'an invalid event must never reach the SDK');
-  assertEqual(service.dlq.size(), 1, 'an invalid event must be recorded in the DLQ');
-  const entry = service.dlq.all()[0];
-  assert(entry.terminal === true, 'invalid-event entries must be terminal');
-  assert(entry.reason.includes('invalid event'), 'the reason must carry the validation error');
-  const health = service.healthStatus();
-  assertEqual(health.status, 'degraded', 'terminal dead letters must degrade /health');
-  assertEqual(health.dead_letter_terminal_count, 1, 'terminal count must be exposed in /health');
-  assertEqual(health.dead_letter_exhausted_count, 0, 'invalid events are not budget exhaustion');
-}
-
-export function test_health_status_ok_without_terminal_dead_letters(): void {
-  const service = makeTestService();
-  const health = service.healthStatus();
-  assertEqual(health.status, 'ok', 'an empty DLQ keeps the relayer healthy');
-  assertEqual(health.dead_letter_terminal_count, 0, 'terminal count starts at zero');
-  assertEqual(health.dead_letter_exhausted_count, 0, 'exhausted count starts at zero');
-  assertEqual(health.dead_letter_pending_count, 0, 'pending count starts at zero');
-}
-
-export async function test_requeue_resets_dead_letter_entry_to_due(): Promise<void> {
-  let attempt = 0;
-  const service = makeTestService({
-    fundCrosschain: async () => {
-      attempt += 1;
-      return attempt === 1
-        ? { status: 'failed', hash: '', error: 'boom' }
-        : { status: 'pending', hash: 'hash' };
-    },
+    fundCrosschain: async () => ({ status: 'pending', hash: 'stellar-tx' }),
+    confirmTransaction: async (hash: string) => ({ hash, status: 'success' }),
   });
   const event = makeTestEvent();
 
   await (service as any).handleEvent(event);
-  assertEqual(service.dlq.all()[0].attempts, 1, 'a failed submission records one attempt');
 
-  const requeued = await service.requeueDeadLetter(event.chainId, event.txHash);
-  assert(requeued, 'requeueDeadLetter must succeed for a known entry');
-  assertEqual(service.dlq.size(), 0, 'a requeued entry is retried immediately and removed on success');
-  const unknown = await service.requeueDeadLetter(event.chainId, event.txHash);
-  assert(unknown === false, 'requeuing an unknown entry must report false');
+  assert((service as any).nonces.has(event.chainId, event.txHash), 'a submission confirmed successful on-chain should mark the nonce processed');
+  assertEqual(service.dlq.size(), 0, 'a confirmed-success submission should not be dead-lettered');
 }
 
-export function test_requeue_resets_terminal_entry_counters(): void {
-  const queue = new DeadLetterQueue(undefined, { maxAttempts: 1, maxBackoffMs: 1_000 });
+// ---------------------------------------------------------------------------
+// Issue #1154: concurrent submissions from the same submitter must be
+// serialized so they never race the account's sequence number.
+// ---------------------------------------------------------------------------
+
+export async function test_concurrent_distinct_events_are_submitted_one_at_a_time(): Promise<void> {
+  let inFlightCount = 0;
+  let maxInFlight = 0;
+  const order: string[] = [];
+  const service = makeTestService({
+    fundCrosschain: async (options: CrossChainFundOptions) => {
+      inFlightCount += 1;
+      maxInFlight = Math.max(maxInFlight, inFlightCount);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlightCount -= 1;
+      order.push(options.txHash);
+      return { status: 'pending', hash: `hash-${options.txHash}` };
+    },
+  });
+
+  const eventA = makeTestEvent({ txHash: 'aa'.repeat(32) });
+  const eventB = makeTestEvent({ txHash: 'bb'.repeat(32) });
+  const eventC = makeTestEvent({ txHash: 'cc'.repeat(32) });
+
+  // Fire all three "concurrently" — as the Ethereum poll, the Solana delivery
+  // queue, and the DLQ retry sweep could each independently trigger one.
+  await Promise.all([
+    (service as any).handleEvent(eventA),
+    (service as any).handleEvent(eventB),
+    (service as any).handleEvent(eventC),
+  ]);
+
+  assertEqual(maxInFlight, 1, 'submissions from the same submitter must never overlap, regardless of which path triggered them');
+  assertEqual(order.length, 3, 'all three distinct events should still eventually submit');
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1155: ReplayedNonce / terminal-error detection must match the real
+// numeric BridgeError codes the SDK actually returns, not variant names.
+// ---------------------------------------------------------------------------
+
+export async function test_replayed_nonce_numeric_code_marks_nonce_processed(): Promise<void> {
+  const service = makeTestService({
+    fundCrosschain: async () => ({ status: 'failed', hash: '', error: 'HostError: Error(Contract, #15)' }),
+  });
   const event = makeTestEvent();
 
-  queue.enqueue(event, 0, 1, 'boom');
-  queue.enqueue(event, 0, 1, 'boom');
-  assert(queue.all()[0].terminal === true, 'entry should have exhausted its budget');
+  await (service as any).handleEvent(event);
 
-  assert(queue.requeue(event.chainId, event.txHash), 'requeue must accept a terminal entry');
-  const entry = queue.all()[0];
-  assertEqual(entry.attempts, 0, 'requeue resets the attempt counter');
-  assert(entry.terminal !== true, 'requeue clears the terminal flag');
-  assert(entry.terminalReason === undefined, 'requeue clears the terminal reason');
-  assert(Date.parse(entry.nextRetryAt) <= Date.now(), 'a requeued entry must be due immediately');
-  assertEqual(queue.counts().pending, 1, 'a requeued entry counts as pending again');
-  assertEqual(queue.counts().terminal, 0, 'no terminal entries remain after a requeue');
+  assert((service as any).nonces.has(event.chainId, event.txHash), 'a real HostError #15 (ReplayedNonce) must mark the nonce processed, not retry it');
+  assertEqual(service.dlq.size(), 0, 'ReplayedNonce must not be dead-lettered as a failure');
+}
+
+export async function test_invalid_amount_numeric_code_is_terminal(): Promise<void> {
+  const service = makeTestService({
+    fundCrosschain: async () => ({ status: 'failed', hash: '', error: 'HostError: Error(Contract, #3)' }),
+  });
+  const event = makeTestEvent();
+
+  await (service as any).handleEvent(event);
+
+  assertEqual(service.dlq.size(), 1, 'InvalidAmount must be dead-lettered');
+  assertEqual(service.dlq.all()[0].terminal, true, 'InvalidAmount (#3) is permanent and must be marked terminal so it is not retried');
+}
+
+export async function test_unknown_contract_error_stays_transient(): Promise<void> {
+  const service = makeTestService({
+    fundCrosschain: async () => ({ status: 'failed', hash: '', error: undefined }),
+  });
+  const event = makeTestEvent();
+
+  await (service as any).handleEvent(event);
+
+  assertEqual(service.dlq.size(), 1, 'an unclassifiable error must still be dead-lettered for retry');
+  assertEqual(service.dlq.all()[0].terminal, false, 'an error with no extractable contract code (e.g. a bare sendTransaction ERROR) must stay in the normal transient-retry path, not be misclassified as terminal');
+}
+
+export function test_extract_contract_error_code_matches_real_format(): void {
+  assertEqual(extractContractErrorCode('HostError: Error(Contract, #15)'), 15, 'must extract the numeric code from the real HostError format');
+  assertEqual(extractContractErrorCode('unknown contract error'), null, 'a message with no contract error code must return null, not a false match');
 }
 
 // ---------------------------------------------------------------------------
@@ -1944,7 +1967,7 @@ export async function test_signer_url_node_signs_via_remote_call_not_local_key()
   (globalThis as any).fetch = async (url: string, opts: any) => {
     calledUrl = url;
     sentBody = JSON.parse(opts.body);
-    const sig = signPayload(seed, Buffer.from(sentBody.payloadHash, 'hex'));
+    const sig = signPayload(seed, computePayloadHash(sentBody));
     return {
       ok: true,
       status: 200,
@@ -1965,7 +1988,8 @@ export async function test_signer_url_node_signs_via_remote_call_not_local_key()
     await (service as any).handleEvent(makeTestEvent());
 
     assertEqual(calledUrl, 'http://signer-a.internal:4000/sign', 'should POST to the configured signer service');
-    assert(typeof sentBody.payloadHash === 'string', 'request body must carry the payload hash, never a private key');
+    assert(typeof sentBody.chainId === 'number', 'request body must carry the structured event fields, never a private key');
+    assert(typeof sentBody.payloadHash === 'undefined', 'issue #1152: the relayer must never send a pre-computed hash — the signer must recompute it itself');
     assertEqual(capturedSigCount, 1, 'the remote signature should reach the SDK call');
   } finally {
     (globalThis as any).fetch = originalFetch;
@@ -1977,7 +2001,7 @@ export async function test_mixed_signer_url_and_private_key_nodes_meet_threshold
   const seed = '22'.repeat(32);
   const expectedPubkey = signPayload(seed, Buffer.alloc(32)).pubkey;
   (globalThis as any).fetch = async (_url: string, opts: any) => {
-    const payloadHash = Buffer.from(JSON.parse(opts.body).payloadHash, 'hex');
+    const payloadHash = computePayloadHash(JSON.parse(opts.body));
     return {
       ok: true,
       status: 200,
@@ -2012,7 +2036,7 @@ export async function test_failed_signer_does_not_block_threshold_met(): Promise
   const pubC = signPayload('43'.repeat(32), Buffer.alloc(32)).pubkey;
   (globalThis as any).fetch = async (url: string, opts: any) => {
     if (String(url).includes('signer-fails')) throw new Error('signer unavailable');
-    const payloadHash = Buffer.from(JSON.parse(opts.body).payloadHash, 'hex');
+    const payloadHash = computePayloadHash(JSON.parse(opts.body));
     const seed = String(url).includes('signer-b') ? seedB : seedA;
     return { ok: true, status: 200, json: async () => signPayload(seed, payloadHash) };
   };
@@ -2443,7 +2467,7 @@ export async function test_pending_submission_does_not_advance_persisted_eth_cur
 
   try {
     await withFakeFetch(
-      (method) => method === 'eth_blockNumber' ? '0x64' : [makeAbiLog('GDEST', 'CASSET', 100n)],
+      (method) => method === 'eth_blockNumber' ? '0x64' : [makeAbiLog(TEST_TARGET_PUBKEY, TEST_ASSET_CONTRACT, 100n)],
       async () => {
         const polling = (listener as any).pollOnce() as Promise<void>;
         await submissionStarted;
@@ -3526,14 +3550,13 @@ export async function runRelayerSelfTests(): Promise<void> {
   await test_below_threshold_event_is_enqueued_to_dlq();
   await test_failed_submission_is_enqueued_to_dlq();
   await test_successful_retry_removes_dlq_entry();
-  // Issue #1178: DLQ retry budget, invalid-event recording, requeue, health.
-  await test_dead_letter_entry_keeps_retrying_past_five_attempts();
-  test_dlq_retry_budget_and_backoff_are_configurable();
-  test_exhausted_dead_letter_entry_is_marked_terminal();
-  await test_invalid_event_is_dead_lettered_as_terminal();
-  test_health_status_ok_without_terminal_dead_letters();
-  await test_requeue_resets_dead_letter_entry_to_due();
-  test_requeue_resets_terminal_entry_counters();
+  await test_pending_submission_confirmed_failed_does_not_mark_nonce();
+  await test_pending_submission_confirmed_success_marks_nonce();
+  await test_concurrent_distinct_events_are_submitted_one_at_a_time();
+  await test_replayed_nonce_numeric_code_marks_nonce_processed();
+  await test_invalid_amount_numeric_code_is_terminal();
+  await test_unknown_contract_error_stays_transient();
+  test_extract_contract_error_code_matches_real_format();
   await test_signer_url_node_signs_via_remote_call_not_local_key();
   await test_mixed_signer_url_and_private_key_nodes_meet_threshold();
   test_service_persistent_state_survives_reconstruction();

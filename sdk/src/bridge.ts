@@ -91,8 +91,9 @@ import {
   scValToNative,
   TransactionBuilder,
   BASE_FEE,
+  hash as sha256Hash,
 } from '@stellar/stellar-sdk';
-import { createHash } from 'crypto';
+import { Buffer } from 'buffer';
 
 export interface CommitmentHashOptions {
   contractId: string;
@@ -114,8 +115,8 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
   amountBytes.writeBigUInt64BE(amount & ((1n << 64n) - 1n), 8);
   const nonceBytes = Buffer.alloc(8);
   nonceBytes.writeBigUInt64BE(nonce);
-  const networkId = createHash('sha256').update(options.networkPassphrase).digest();
-  return createHash('sha256').update(Buffer.concat([
+  const networkId = sha256Hash(Buffer.from(options.networkPassphrase));
+  return Buffer.from(sha256Hash(Buffer.concat([
     Buffer.from('onboarding_bridge_commitment_v1'),
     Buffer.from(options.contractId),
     networkId,
@@ -124,14 +125,14 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
     Buffer.from(options.asset),
     amountBytes,
     nonceBytes,
-  ])).digest('hex');
+  ]))).toString('hex');
 }
 
 const MAX_I128 = (1n << 127n) - 1n;
 const MAX_U64 = (1n << 64n) - 1n;
 
-function sha256(data: Buffer | string): Buffer {
-  return createHash('sha256').update(data).digest();
+function sha256(data: Buffer | Uint8Array | string): Buffer {
+  return Buffer.from(sha256Hash(data instanceof Buffer ? data : typeof data === 'string' ? Buffer.from(data) : Buffer.from(data)));
 }
 
 /**
@@ -287,7 +288,7 @@ export class OnboardingBridgeSDK {
     // failures (network/timeout/rate-limit) with exponential backoff + jitter.
     // Reads use an aggressive policy; writes use a conservative one (see retry.ts).
     this.provider = withRpcRetry(
-      new rpc.Server(config.rpcUrl),
+      new rpc.Server(config.rpcUrl, { ...config.rpcOptions, allowHttp: config.allowHttp ?? config.rpcOptions?.allowHttp }),
       config.retry,
     );
     this.networkPassphrase = config.networkPassphrase;
@@ -3536,12 +3537,50 @@ export class OnboardingBridgeSDK {
             () => this.provider.sendTransaction(preparedTx),
           );
 
-          return { hash: response.hash, status: response.status === 'PENDING' ? 'pending' : 'failed' };
+          // `sendTransaction` returning anything other than PENDING (e.g. an
+          // ERROR status from a sequence-number collision) carries no thrown
+          // exception and no message by default — see issue #1155. Surface
+          // at least the raw status so this doesn't collapse into an
+          // information-free "unknown contract error" downstream.
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+            ...(response.status !== 'PENDING' ? { error: `sendTransaction returned ${response.status}` } : {}),
+          };
         } catch (error: any) {
           return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
         }
       },
     );
+  }
+
+  /**
+   * Poll an already-submitted transaction until it reaches real ledger
+   * finality. `fundCrosschain` (and every other mutating method) returns
+   * `'pending'` as soon as Soroban RPC accepts the transaction into its
+   * submission queue — that is NOT the same as the transaction having
+   * actually applied (see issue #1153). It can still fail once applied (a
+   * drained reserve, a sequence collision, exceeded resource/fee limits) or
+   * expire without ever being included.
+   *
+   * Callers that must know the real outcome before treating an action as
+   * done — for example, the relayer deciding whether it is safe to mark a
+   * cross-chain nonce as processed — should call this with the `hash` from
+   * a `'pending'` result and only treat `'success'` as final.
+   *
+   * @param hash - The transaction hash returned by the original submission.
+   * @param contractMethod - Optional label passed through to observability hooks.
+   */
+  async confirmTransaction(hash: string, contractMethod?: string): Promise<ConfirmedTransactionResult<{}>> {
+    try {
+      const response = await this.pollTransaction(hash, contractMethod);
+      if (response.status === 'FAILED') {
+        return { hash, status: 'failed', error: `Transaction ${hash} failed on chain` };
+      }
+      return { hash, status: 'success' };
+    } catch (error: any) {
+      return { hash, status: 'failed', error: error.message || 'Failed while waiting for transaction confirmation' };
+    }
   }
 
   /**
