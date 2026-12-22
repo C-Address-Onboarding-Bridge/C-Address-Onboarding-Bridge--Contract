@@ -71,6 +71,83 @@ export enum BridgeErrorCode {
   PendingTransferExpired = 57,
 }
 
+/**
+ * Machine-readable codes for every error the SDK throws itself (as opposed to
+ * contract reverts, which carry a {@link BridgeErrorCode}).
+ *
+ * | Code | Retryable | Meaning |
+ * | --- | --- | --- |
+ * | `INVALID_ARGUMENT` | no | A caller-supplied value failed validation |
+ * | `INVALID_ADDRESS` | no | Not a valid G- or C-address |
+ * | `INVALID_ACCOUNT_ADDRESS` | no | Not a valid G-address |
+ * | `INVALID_CONTRACT_ADDRESS` | no | Not a valid C-address |
+ * | `INVALID_RELAYER_PUBKEY` | no | Not a 64-char lowercase hex pubkey |
+ * | `UNSUPPORTED_PROVIDER` | no | Unknown on/off-ramp provider |
+ * | `NETWORK_CONFIG` | no | Unknown network preset or conflicting override |
+ * | `RPC_ERROR` | yes | The RPC node returned an error |
+ * | `EMPTY_RESULT` | no | A simulation returned no value |
+ * | `CONTRACT_ERROR` | no | The contract reverted with a `BridgeError` |
+ * | `ABORTED` | no | The call was cancelled via `AbortSignal` |
+ * | `FEE_BUMP` | no | A fee-bump envelope could not be built |
+ * | `MEMO` | no | A memo value does not fit the protocol limits |
+ * | `SIGNER` | no | A wallet or keypair failed to sign |
+ * | `UNKNOWN` | no | Anything else |
+ */
+export type BridgeSdkErrorCode =
+  | 'INVALID_ARGUMENT'
+  | 'INVALID_ADDRESS'
+  | 'INVALID_ACCOUNT_ADDRESS'
+  | 'INVALID_CONTRACT_ADDRESS'
+  | 'INVALID_RELAYER_PUBKEY'
+  | 'UNSUPPORTED_PROVIDER'
+  | 'NETWORK_CONFIG'
+  | 'RPC_ERROR'
+  | 'EMPTY_RESULT'
+  | 'CONTRACT_ERROR'
+  | 'ABORTED'
+  | 'FEE_BUMP'
+  | 'MEMO'
+  | 'SIGNER'
+  | 'UNKNOWN';
+
+/** Options accepted by the {@link BridgeSdkError} constructor. */
+export interface BridgeSdkErrorOptions {
+  /** Whether retrying the same call may succeed. Defaults to `false`. */
+  retryable?: boolean;
+  /** The underlying error, if any. */
+  cause?: unknown;
+  /** Contract error code, when the failure is a contract revert. */
+  contractCode?: BridgeErrorCode;
+}
+
+/**
+ * Base class for every error the SDK throws. Carries a machine-readable
+ * {@link BridgeSdkErrorCode}, a `retryable` hint and the original `cause`.
+ * `message` is unchanged from the plain `Error` it replaces, so existing
+ * message-matching callers keep working.
+ */
+export class BridgeSdkError extends Error {
+  readonly code: BridgeSdkErrorCode;
+  readonly retryable: boolean;
+  readonly cause?: unknown;
+  readonly contractCode?: BridgeErrorCode;
+
+  constructor(code: BridgeSdkErrorCode, message: string, options: BridgeSdkErrorOptions = {}) {
+    super(message);
+    this.name = 'BridgeSdkError';
+    this.code = code;
+    this.retryable = options.retryable ?? false;
+    this.cause = options.cause;
+    this.contractCode = options.contractCode;
+    Object.setPrototypeOf(this, BridgeSdkError.prototype);
+  }
+}
+
+/** True when `error` is a {@link BridgeSdkError} (or subclass) with a code. */
+export function isBridgeSdkError(error: unknown): error is BridgeSdkError {
+  return error instanceof BridgeSdkError;
+}
+
 const CONTRACT_ERROR_RE = /Error\(Contract,\s*#?(\d+)\)/;
 
 /**
@@ -95,4 +172,21 @@ export function parseContractError(
   if (!name) return null;
 
   return { code: code as BridgeErrorCode, name };
+}
+
+/**
+ * Wrap a raw RPC/contract error string in a {@link BridgeSdkError}. When the
+ * string carries a known `Error(Contract, #N)` code the error gets
+ * `code: 'CONTRACT_ERROR'` and `contractCode` set; otherwise `code: 'RPC_ERROR'`
+ * and `retryable: true`.
+ */
+export function toBridgeSdkError(rawErrorMessage: string, cause?: unknown): BridgeSdkError {
+  const parsed = parseContractError(rawErrorMessage);
+  if (parsed) {
+    return new BridgeSdkError('CONTRACT_ERROR', rawErrorMessage, {
+      cause,
+      contractCode: parsed.code,
+    });
+  }
+  return new BridgeSdkError('RPC_ERROR', rawErrorMessage, { cause, retryable: true });
 }
