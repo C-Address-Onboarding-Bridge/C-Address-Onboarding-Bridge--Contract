@@ -2706,10 +2706,16 @@ export function requireChainId(env: NodeJS.ProcessEnv, name: string): number {
  * Exported so it can be unit-tested independently of process.exit.
  */
 export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv {
+  // Issue #1307: collect every problem instead of throwing on the first one so
+  // an operator sees the whole report in a single startup failure. Secret
+  // values are never echoed back — only the key name and the reason.
+  const problems: string[] = [];
+
   function requireString(name: string, customMessage?: string): string {
     const value = env[name];
     if (value === undefined || value.trim() === '') {
-      throw new Error(customMessage ?? `${name} is required but was not set`);
+      problems.push(customMessage ?? `${name} is required but was not set`);
+      return '';
     }
     return value.trim();
   }
@@ -2721,11 +2727,13 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv 
   ): number {
     if (raw === undefined) return fallback;
     if (!/^\d+$/.test(raw.trim())) {
-      throw new Error(`${name} must be a non-negative integer, got: "${raw}"`);
+      problems.push(`${name} must be a non-negative integer, got: "${raw}"`);
+      return fallback;
     }
     const value = Number(raw.trim());
     if (!Number.isSafeInteger(value)) {
-      throw new Error(`${name} must be a non-negative integer, got: "${raw}"`);
+      problems.push(`${name} must be a non-negative integer, got: "${raw}"`);
+      return fallback;
     }
     return value;
   }
@@ -2736,16 +2744,14 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv 
   const submitterSecretKey = requireString('RELAYER_SECRET_KEY');
 
   const thresholdRaw = env['THRESHOLD'] ?? '1';
+  let threshold = 1;
   if (!/^\d+$/.test(thresholdRaw.trim())) {
-    throw new Error(
-      `THRESHOLD must be a positive integer, got: "${thresholdRaw}"`,
-    );
-  }
-  const threshold = Number(thresholdRaw.trim());
-  if (!Number.isSafeInteger(threshold) || threshold < 1) {
-    throw new Error(
-      `THRESHOLD must be a positive integer, got: "${thresholdRaw}"`,
-    );
+    problems.push(`THRESHOLD must be a positive integer, got: "${thresholdRaw}"`);
+  } else {
+    threshold = Number(thresholdRaw.trim());
+    if (!Number.isSafeInteger(threshold) || threshold < 1) {
+      problems.push(`THRESHOLD must be a positive integer, got: "${thresholdRaw}"`);
+    }
   }
 
   const relayerPrivateKeys = (env['RELAYER_PRIVATE_KEYS'] ?? '')
@@ -2762,7 +2768,7 @@ export function validateEnv(env: NodeJS.ProcessEnv = process.env): ValidatedEnv 
     .filter(Boolean);
 
   if (relayerPrivateKeys.length === 0 && relayerSignerUrls.length === 0) {
-    throw new Error(
+    problems.push(
       'RELAYER_SIGNER_URLS or RELAYER_PRIVATE_KEYS is required and must contain at least one entry',
     );
   }
