@@ -388,6 +388,55 @@ fn bench_claim_timelocked() -> BenchResult {
     }
 }
 
+fn bench_batch_claim_timelocked(batch_size: u32) -> BenchResult {
+    let (env, bridge_id, token_id, admin, fee_collector) = setup_env();
+    let bridge = onboarding_bridge::OnboardingBridgeClient::new(&env, &bridge_id);
+    let token = BenchTokenClient::new(&env, &token_id);
+
+    bridge.initialize(&admin, &fee_collector, &100u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    let user = Address::generate(&env);
+    token.mint(&user, &(10_000i128 * batch_size as i128));
+    let release_time = env.ledger().timestamp() + 86_400u64;
+    let mut ids = Vec::new(&env);
+    for _ in 0..batch_size {
+        let target = Address::generate(&env);
+        let id = bridge.fund_c_address_timelocked(
+            &user,
+            &target,
+            &token_id,
+            &10_000i128,
+            &release_time,
+            &0u64,
+            &None,
+            &None,
+        );
+        ids.push_back(id);
+    }
+    env.ledger().set_timestamp(release_time + 1);
+
+    env.cost_estimate().budget().reset_default();
+    env.cost_estimate().budget().reset_tracker();
+
+    bridge.batch_claim_timelocked(&ids);
+
+    let cpu = env.cost_estimate().budget().cpu_instruction_cost();
+    let mem = env.cost_estimate().budget().memory_bytes_cost();
+
+    BenchResult {
+        function_name: "batch_claim_timelocked",
+        variant: match batch_size {
+            1 => "1",
+            10 => "10",
+            25 => "25",
+            _ => "custom",
+        },
+        cpu_insns: cpu,
+        mem_bytes: mem,
+    }
+}
+
 fn bench_commit_fund() -> BenchResult {
     let (env, bridge_id, token_id, admin, fee_collector) = setup_env();
     let bridge = onboarding_bridge::OnboardingBridgeClient::new(&env, &bridge_id);
@@ -561,6 +610,9 @@ fn main() {
         // Second-sprint features
         bench_fund_c_address_timelocked(),
         bench_claim_timelocked(),
+        bench_batch_claim_timelocked(1),
+        bench_batch_claim_timelocked(10),
+        bench_batch_claim_timelocked(25),
         bench_commit_fund(),
         bench_reveal_fund(),
         bench_tiered_fee_lookup(),
@@ -605,6 +657,9 @@ mod bench_tests {
             // Second-sprint features
             bench_fund_c_address_timelocked(),
             bench_claim_timelocked(),
+            bench_batch_claim_timelocked(1),
+            bench_batch_claim_timelocked(10),
+            bench_batch_claim_timelocked(25),
             bench_commit_fund(),
             bench_reveal_fund(),
             bench_tiered_fee_lookup(),
