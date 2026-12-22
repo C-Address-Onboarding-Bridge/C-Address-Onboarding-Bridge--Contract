@@ -26,6 +26,7 @@ import {
   ExecuteUpgradeOptions,
   CancelUpgradeOptions,
   PendingUpgrade,
+  PendingTransfer,
   ExecuteMetaFundOptions,
   MetaFundParams,
   ReclaimTokensOptions,
@@ -49,6 +50,20 @@ import {
   withRpcHook,
   fireRpcCall,
 } from './observability';
+import { BridgeErrorCode, parseContractError } from './errors';
+
+/**
+ * Derives the optional `errorCode`/`errorName` fields of {@link TransactionResult}
+ * from a caught exception, by parsing its message for a Soroban
+ * `Error(Contract, #N)` code via {@link parseContractError}. Returns `{}`
+ * (no fields) when the message doesn't contain a recognizable contract error
+ * code, so it's safe to spread into every mutating method's catch-block
+ * result unconditionally.
+ */
+function errorResultFields(error: any): { errorCode?: number; errorName?: string } {
+  const parsed = parseContractError(error?.message);
+  return parsed ? { errorCode: parsed.code, errorName: parsed.name } : {};
+}
 
 /**
  * Maximum number of `(target, amount)` pairs that can be included in a single
@@ -90,8 +105,9 @@ import {
   scValToNative,
   TransactionBuilder,
   BASE_FEE,
+  hash as sha256Hash,
 } from '@stellar/stellar-sdk';
-import { createHash } from 'crypto';
+import { Buffer } from 'buffer';
 
 export interface CommitmentHashOptions {
   contractId: string;
@@ -113,8 +129,8 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
   amountBytes.writeBigUInt64BE(amount & ((1n << 64n) - 1n), 8);
   const nonceBytes = Buffer.alloc(8);
   nonceBytes.writeBigUInt64BE(nonce);
-  const networkId = createHash('sha256').update(options.networkPassphrase).digest();
-  return createHash('sha256').update(Buffer.concat([
+  const networkId = sha256Hash(Buffer.from(options.networkPassphrase));
+  return Buffer.from(sha256Hash(Buffer.concat([
     Buffer.from('onboarding_bridge_commitment_v1'),
     Buffer.from(options.contractId),
     networkId,
@@ -123,14 +139,31 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
     Buffer.from(options.asset),
     amountBytes,
     nonceBytes,
-  ])).digest('hex');
+  ]))).toString('hex');
+}
+
+/** Reproduce the contract's stable Receipt event id for a funding call. */
+export function computeReceiptId(options: {
+  ledgerSequence: number;
+  source: string;
+  target: string;
+  amount: string | number | bigint;
+  nonce?: string | number | bigint;
+}): string {
+  const amount = BigInt(options.amount);
+  const nonce = BigInt(options.nonce ?? 0);
+  if (amount < -(1n << 127n) || amount > (1n << 127n) - 1n) throw new Error('amount must fit i128');
+  const amountBytes = Buffer.alloc(16); amountBytes.writeBigInt64BE(amount >> 64n, 0); amountBytes.writeBigUInt64BE(amount & MAX_U64, 8);
+  const seq = Buffer.alloc(4); seq.writeUInt32BE(options.ledgerSequence >>> 0);
+  const nonceBytes = Buffer.alloc(8); nonceBytes.writeBigUInt64BE(nonce);
+  return sha256(Buffer.concat([Buffer.from('onboarding_bridge_receipt_v1'), seq, Buffer.from(options.source), Buffer.from(options.target), amountBytes, nonceBytes])).toString('hex');
 }
 
 const MAX_I128 = (1n << 127n) - 1n;
 const MAX_U64 = (1n << 64n) - 1n;
 
-function sha256(data: Buffer | string): Buffer {
-  return createHash('sha256').update(data).digest();
+function sha256(data: Buffer | Uint8Array | string): Buffer {
+  return Buffer.from(sha256Hash(data instanceof Buffer ? data : typeof data === 'string' ? Buffer.from(data) : Buffer.from(data)));
 }
 
 /**
@@ -286,7 +319,7 @@ export class OnboardingBridgeSDK {
     // failures (network/timeout/rate-limit) with exponential backoff + jitter.
     // Reads use an aggressive policy; writes use a conservative one (see retry.ts).
     this.provider = withRpcRetry(
-      new rpc.Server(config.rpcUrl),
+      new rpc.Server(config.rpcUrl, { ...config.rpcOptions, allowHttp: config.allowHttp ?? config.rpcOptions?.allowHttp }),
       config.retry,
     );
     this.networkPassphrase = config.networkPassphrase;
@@ -403,6 +436,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -496,6 +530,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -564,6 +599,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -649,6 +685,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -727,6 +764,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -821,6 +859,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -907,6 +946,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -1066,6 +1106,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -1149,7 +1190,7 @@ export class OnboardingBridgeSDK {
           options.targets.forEach((t, i) => assertContractAddress(t, `targets[${i}]`));
           assertContractAddress(options.asset, 'asset');
         } catch (error: any) {
-          return [{ hash: '', status: 'failed', error: error.message || 'Unknown error' }];
+          return [{ hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) }];
         }
 
         const total = options.targets.length;
@@ -1234,6 +1275,7 @@ export class OnboardingBridgeSDK {
               hash: '',
               status: 'failed',
               error: error.message || 'Unknown error',
+              ...errorResultFields(error),
             };
           }
 
@@ -1393,6 +1435,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -1483,6 +1526,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -1858,7 +1902,8 @@ export class OnboardingBridgeSDK {
     );
 
     if ('error' in result && result.error) {
-      if (/Error\(Contract,\s*#?14\)/.test(result.error)) {
+      const parsed = parseContractError(result.error);
+      if (parsed?.code === BridgeErrorCode.LoyaltyTokenNotSet) {
         return null;
       }
       throw new Error(`Failed to get loyalty token: ${result.error}`);
@@ -1982,6 +2027,21 @@ export class OnboardingBridgeSDK {
 
     const scVal = this.requireRetval(result, 'query_accrued_fees');
     return scValToNative(scVal).toString();
+  }
+
+  /** Return the read-only TVL buckets tracked for an asset. */
+  async queryTvl(asset: string): Promise<{ timelocked: string; commitments: string; crosschainReserve: string; accruedFees: string; total: string }> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(this.hooks, 'simulateTransaction', { contractMethod: 'query_tvl' }, () =>
+      this.provider.simulateTransaction(this.buildSimulationTx('query_tvl', [new Address(asset)])),
+    );
+    if ('error' in result && result.error) throw new Error(`Failed to query TVL: ${result.error}`);
+    const native = scValToNative(this.requireRetval(result, 'query_tvl')) as any;
+    return {
+      timelocked: String(native.timelocked), commitments: String(native.commitments),
+      crosschainReserve: String(native.crosschain_reserve ?? native.crosschainReserve),
+      accruedFees: String(native.accrued_fees ?? native.accruedFees), total: String(native.total),
+    };
   }
 
   /**
@@ -2175,6 +2235,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2237,6 +2298,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2302,6 +2364,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2364,6 +2427,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2449,6 +2513,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2535,6 +2600,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2628,6 +2694,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2698,6 +2765,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2819,6 +2887,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2890,6 +2959,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -2936,7 +3006,31 @@ export class OnboardingBridgeSDK {
    * @throws {Error} On RPC failure.
    */
   async getPendingFeeCollectorProposal(): Promise<PendingTransfer | null> {
-    return this.getPendingTransfer('query_pending_fee_collector', 'fee collector');
+    const result = await withRpcHook(
+      this.hooks,
+      'simulateTransaction',
+      { contractMethod: 'query_pending_fee_collector' },
+      () => this.provider.simulateTransaction(this.buildSimulationTx('query_pending_fee_collector', [])),
+    );
+
+    if ('error' in result && result.error) {
+      throw new Error(`Failed to get pending fee collector proposal: ${result.error}`);
+    }
+
+    const scVal = (result as any).results?.[0]?.retval;
+    if (!scVal) return null;
+    const native = scValToNative(scVal) as any;
+    if (!native) return null;
+    // The contract stores `{ address, expires_after_ledger }`; older
+    // deployments returned the bare address with no expiry.
+    const address = native.address ?? native;
+    const expiresAfterLedger =
+      native.expires_after_ledger ?? native.expiresAfterLedger;
+    if (!address) return null;
+    return {
+      address: address.toString(),
+      expiresAfterLedger: Number(expiresAfterLedger ?? 0),
+    };
   }
 
   /**
@@ -3043,6 +3137,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -3145,6 +3240,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -3261,6 +3357,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -3422,6 +3519,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -3511,12 +3609,50 @@ export class OnboardingBridgeSDK {
             () => this.provider.sendTransaction(preparedTx),
           );
 
-          return { hash: response.hash, status: response.status === 'PENDING' ? 'pending' : 'failed' };
+          // `sendTransaction` returning anything other than PENDING (e.g. an
+          // ERROR status from a sequence-number collision) carries no thrown
+          // exception and no message by default — see issue #1155. Surface
+          // at least the raw status so this doesn't collapse into an
+          // information-free "unknown contract error" downstream.
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+            ...(response.status !== 'PENDING' ? { error: `sendTransaction returned ${response.status}` } : {}),
+          };
         } catch (error: any) {
-          return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+          return { hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) };
         }
       },
     );
+  }
+
+  /**
+   * Poll an already-submitted transaction until it reaches real ledger
+   * finality. `fundCrosschain` (and every other mutating method) returns
+   * `'pending'` as soon as Soroban RPC accepts the transaction into its
+   * submission queue — that is NOT the same as the transaction having
+   * actually applied (see issue #1153). It can still fail once applied (a
+   * drained reserve, a sequence collision, exceeded resource/fee limits) or
+   * expire without ever being included.
+   *
+   * Callers that must know the real outcome before treating an action as
+   * done — for example, the relayer deciding whether it is safe to mark a
+   * cross-chain nonce as processed — should call this with the `hash` from
+   * a `'pending'` result and only treat `'success'` as final.
+   *
+   * @param hash - The transaction hash returned by the original submission.
+   * @param contractMethod - Optional label passed through to observability hooks.
+   */
+  async confirmTransaction(hash: string, contractMethod?: string): Promise<ConfirmedTransactionResult<{}>> {
+    try {
+      const response = await this.pollTransaction(hash, contractMethod);
+      if (response.status === 'FAILED') {
+        return { hash, status: 'failed', error: `Transaction ${hash} failed on chain` };
+      }
+      return { hash, status: 'success' };
+    } catch (error: any) {
+      return { hash, status: 'failed', error: error.message || 'Failed while waiting for transaction confirmation' };
+    }
   }
 
   /**
@@ -3642,7 +3778,7 @@ export class OnboardingBridgeSDK {
           status: response.status === 'PENDING' ? 'pending' : 'failed',
         };
       } catch (error: any) {
-        return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+        return { hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) };
       }
     });
   }
@@ -3698,7 +3834,7 @@ export class OnboardingBridgeSDK {
           );
           return { hash: response.hash, status: response.status === 'PENDING' ? 'pending' : 'failed' };
         } catch (error: any) {
-          return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+          return { hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) };
         }
       },
     );
@@ -3755,7 +3891,7 @@ export class OnboardingBridgeSDK {
           );
           return { hash: response.hash, status: response.status === 'PENDING' ? 'pending' : 'failed' };
         } catch (error: any) {
-          return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+          return { hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) };
         }
       },
     );
@@ -3820,7 +3956,7 @@ export class OnboardingBridgeSDK {
           );
           return { hash: response.hash, status: response.status === 'PENDING' ? 'pending' : 'failed' };
         } catch (error: any) {
-          return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+          return { hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) };
         }
       },
     );
@@ -3945,6 +4081,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4022,6 +4159,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4100,6 +4238,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4177,6 +4316,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4264,6 +4404,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4348,6 +4489,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4426,6 +4568,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -4504,6 +4647,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -5014,6 +5158,14 @@ export class OnboardingBridgeSDK {
       const response = await this.pollTransaction(submitted.hash, method);
 
       if (response.status === 'FAILED') {
+        // Known limitation: unlike the pre-submission errors handled by
+        // errorResultFields() (which parse an `Error(Contract, #N)` string
+        // thrown synchronously from simulate/prepare), the contract's panic
+        // code for an on-chain-failed transaction is not in a plain string
+        // here — Soroban RPC's getTransaction only exposes it via decoding
+        // diagnostic events / resultMetaXdr, which this SDK does not parse
+        // anywhere today. So no errorCode/errorName can be attached to this
+        // branch without adding real XDR diagnostic-event decoding.
         return {
           hash: submitted.hash,
           status: 'failed',
@@ -5035,6 +5187,7 @@ export class OnboardingBridgeSDK {
         hash: submitted.hash,
         status: 'failed',
         error: error.message || 'Failed while waiting for transaction confirmation',
+        ...errorResultFields(error),
       };
     }
   }
@@ -5117,6 +5270,7 @@ export class OnboardingBridgeSDK {
             hash: '',
             status: 'failed',
             error: error.message || 'Unknown error',
+            ...errorResultFields(error),
           };
         }
       },
@@ -5354,7 +5508,7 @@ export class OnboardingBridgeSDK {
           status: response.status === 'PENDING' ? 'pending' : 'failed',
         };
       } catch (error: any) {
-        return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
+        return { hash: '', status: 'failed', error: error.message || 'Unknown error', ...errorResultFields(error) };
       }
     });
   }

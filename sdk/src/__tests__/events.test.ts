@@ -107,13 +107,13 @@ describe('EventSubscriber', () => {
   });
 
   describe('polling loop', () => {
-    it('starts polling on the first listener and stops when the last unsubscribes', () => {
+    it('starts polling on the first listener and stops when the last unsubscribes', async () => {
       const unsub = subscriber.on('CAddressFunded', jest.fn());
-      jest.advanceTimersByTime(3_000);
+      await jest.advanceTimersByTimeAsync(3_000);
       expect(mockGetEvents).toHaveBeenCalledTimes(3);
 
       unsub();
-      jest.advanceTimersByTime(3_000);
+      await jest.advanceTimersByTimeAsync(3_000);
       expect(mockGetEvents).toHaveBeenCalledTimes(3);
     });
 
@@ -121,9 +121,8 @@ describe('EventSubscriber', () => {
       mockGetEvents.mockRejectedValueOnce(new Error('rpc down'));
       subscriber.on('CAddressFunded', jest.fn());
 
-      jest.advanceTimersByTime(1_000);
-      await Promise.resolve();
-      jest.advanceTimersByTime(1_000);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await jest.advanceTimersByTimeAsync(1_000);
       expect(mockGetEvents).toHaveBeenCalledTimes(2);
     });
 
@@ -160,8 +159,7 @@ describe('EventSubscriber', () => {
         return fundedEventResponse('tok-1');
       });
 
-      jest.advanceTimersByTime(10_000);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(10_000);
 
       expect(received).toHaveLength(1);
     });
@@ -217,7 +215,10 @@ describe('EventSubscriber', () => {
 
       expect(mockGetLatestLedger).toHaveBeenCalledTimes(1);
       const firstCall = mockGetEvents.mock.calls[0][0];
-      expect(firstCall.startLedger).toBe(999);
+      // Matches the shared beforeEach's getLatestLedger mock ({ sequence: 100 });
+      // this test verifies startLedger is resolved from getLatestLedger's
+      // sequence, not a specific magic number.
+      expect(firstCall.startLedger).toBe(100);
       expect(firstCall.cursor).toBeUndefined();
     });
 
@@ -276,9 +277,9 @@ describe('EventSubscriber', () => {
       mockGetEvents.mockRejectedValueOnce(new Error('rpc down'));
       subscriber.on('error', jest.fn());
 
-      jest.advanceTimersByTime(1_000);
+      await jest.advanceTimersByTimeAsync(1_000);
       // The existing test pattern: just verify the loop stays alive (call count)
-      jest.advanceTimersByTime(1_000);
+      await jest.advanceTimersByTimeAsync(1_000);
       expect(mockGetEvents).toHaveBeenCalledTimes(2);
     });
 
