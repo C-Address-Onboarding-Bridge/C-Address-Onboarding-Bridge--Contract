@@ -45,7 +45,9 @@
     "test": "jest",
     "lint": "eslint src/",
     "docs": "typedoc --out docs src/index.ts --name \"C-Address Onboarding Bridge SDK\" --includeVersion",
-    "size": "node scripts/check-bundle-size.mjs"
+    "size": "node scripts/check-bundle-size.mjs",
+    "smoke:exports": "node scripts/smoke-exports.mjs",
+    "smoke:runtime": "node scripts/smoke-runtime.mjs"
   },
   "keywords": ["stellar", "soroban", "c-address", "onboarding", "bridge"],
   "license": "MIT",
