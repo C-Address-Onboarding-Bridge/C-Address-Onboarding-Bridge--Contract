@@ -44,10 +44,10 @@ Always upgrade the contract before upgrading to a new SDK major version.
 
 ```bash
 # Build new contract version
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 
 # The WASM binary is available at:
-# target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+# target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 #### Step 2: Prepare Storage Migration (if needed)
@@ -228,11 +228,11 @@ Persistent storage entries have time-to-live (TTL) values. Before a long mainten
 
 ```bash
 # 1. Build contract
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 
 # 2. Deploy current version to testnet
 soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/onboarding_bridge.wasm \
+  --wasm target/wasm32v1-none/release/onboarding_bridge.wasm \
   --rpc-url https://soroban-testnet.stellar.org \
   --network-passphrase 'Test SDF Network ; September 2015'
 
@@ -252,7 +252,7 @@ npm --workspace relayer run self-test
 
 ```typescript
 // 1. Deploy new version
-const newWasmPath = 'target/wasm32-unknown-unknown/release/onboarding_bridge_v0.2.0.wasm';
+const newWasmPath = 'target/wasm32v1-none/release/onboarding_bridge_v0.2.0.wasm';
 const newWasmHash = await calculateWasmHash(fs.readFileSync(newWasmPath));
 
 // 2. Submit upgrade on testnet
@@ -304,7 +304,7 @@ No action required; redeploy from previous known-good version.
 ```bash
 # Redeploy previous version
 soroban contract deploy \
-  --wasm target/wasm32-unknown-unknown/release/onboarding_bridge_v0.1.0.wasm \
+  --wasm target/wasm32v1-none/release/onboarding_bridge_v0.1.0.wasm \
   --rpc-url https://soroban-testnet.stellar.org
 ```
 
