@@ -188,7 +188,17 @@ export interface RelayerServiceConfig {
   deadLetterQueuePath?: string;
   /** Path for persistent submitted-event nonces. Defaults to `.relayer-nonces.json`. */
   nonceStorePath?: string;
+  /**
+   * Hard deadline, in ms, for a graceful shutdown drain (issue #1308). On
+   * SIGTERM/SIGINT the service stops accepting new events, waits up to this
+   * long for in-flight work to settle, then persists state and exits.
+   * Defaults to `DEFAULT_SHUTDOWN_DEADLINE_MS`.
+   */
+  shutdownDeadlineMs?: number;
 }
+
+/** Default hard deadline for the graceful shutdown drain (30 seconds). */
+export const DEFAULT_SHUTDOWN_DEADLINE_MS = 30_000;
 
 /** Default DLQ retry sweep interval (1 minute). */
 export const DEFAULT_DLQ_RETRY_INTERVAL_MS = 60_000;
