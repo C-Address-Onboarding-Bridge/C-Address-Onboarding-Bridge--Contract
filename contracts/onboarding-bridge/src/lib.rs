@@ -59,6 +59,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use soroban_sdk::xdr::ToXdr;
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Bytes,
     BytesN, Env, IntoVal, Map, Val, Vec,
@@ -1160,6 +1161,62 @@ fn save_fee_bps(env: &Env, fee_bps: &u32) {
     let mut config = read_config(env);
     config.fee_bps = *fee_bps;
     save_config(env, &config);
+}
+
+/// Exact operation approved by a quorum. No wildcard approvals are supported.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HighRiskAction {
+    Upgrade(BytesN<32>, Option<u64>),
+    ExecuteUpgrade(BytesN<32>, Option<u64>),
+    Migrate(Address, bool, Option<u64>),
+    Withdraw(Address, i128, Option<u64>),
+    Configure(bool, Vec<Address>, u32),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalPolicy {
+    pub enabled: bool,
+    pub approvers: Vec<Address>,
+    pub threshold: u32,
+}
+
+#[contracttype]
+#[derive(Clone)]
+struct ActionApprovals {
+    voters: Vec<Address>,
+    expires_at: u64,
+    admin: Address,
+    collector: Address,
+}
+
+fn approval_policy(env: &Env) -> ApprovalPolicy {
+    env.storage().instance().get(&DataKey::ApprovalPolicy).unwrap_or(ApprovalPolicy {
+        enabled: false, approvers: Vec::new(env), threshold: 0,
+    })
+}
+
+fn approval_key(env: &Env, action: &HighRiskAction) -> DataKey {
+    let epoch: u64 = env.storage().instance().get(&DataKey::ApprovalEpoch).unwrap_or(0);
+    DataKey::HighRiskApproval(epoch, env.crypto().sha256(&action.clone().to_xdr(env)).into())
+}
+
+fn consume_high_risk_approval(env: &Env, action: HighRiskAction) -> Result<(), BridgeError> {
+    let policy = approval_policy(env);
+    if !policy.enabled { return Ok(()); }
+    let key = approval_key(env, &action);
+    let approvals: ActionApprovals = env.storage().temporary().get(&key)
+        .ok_or(BridgeError::BelowThreshold)?;
+    if approvals.expires_at <= env.ledger().timestamp()
+        || approvals.admin != read_admin(env)
+        || approvals.collector != read_fee_collector(env)
+        || approvals.voters.len() < policy.threshold {
+        return Err(BridgeError::BelowThreshold);
+    }
+    env.storage().temporary().remove(&key);
+    env.events().publish(("HighRiskExecuted",), action);
+    Ok(())
 }
 
 fn read_fee_bps(env: &Env) -> u32 {
@@ -3852,6 +3909,7 @@ impl OnboardingBridge {
         // Only the current fee collector may withdraw accrued fees.
         let fee_collector = read_fee_collector(&env);
         fee_collector.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::Withdraw(asset.clone(), amount, nonce))?;
         consume_nonce(&env, &fee_collector, nonce)?;
 
         if amount <= 0 {
@@ -4675,6 +4733,7 @@ impl OnboardingBridge {
         check_not_deactivated(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::Upgrade(new_wasm_hash.clone(), nonce))?;
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
 
@@ -4827,6 +4886,7 @@ impl OnboardingBridge {
         check_not_deactivated(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::ExecuteUpgrade(expected_hash.clone(), nonce))?;
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
 
@@ -4937,6 +4997,7 @@ impl OnboardingBridge {
         check_initialized(&env)?;
         let admin = read_admin(&env);
         admin.require_auth();
+        consume_high_risk_approval(&env, HighRiskAction::Migrate(new_contract.clone(), migrate_data, nonce))?;
 
         if is_deactivated(&env) {
             return Err(BridgeError::ContractDeactivated);
