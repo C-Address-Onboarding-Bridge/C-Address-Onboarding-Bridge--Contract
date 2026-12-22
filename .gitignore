@@ -13,6 +13,10 @@ deploy-config*.json
 # Compiled contract artifacts
 *.wasm
 
+# cargo-mutants output
+mutants.out/
+mutants.out.old/
+
 # Logs
 *.log
 npm-debug.log*

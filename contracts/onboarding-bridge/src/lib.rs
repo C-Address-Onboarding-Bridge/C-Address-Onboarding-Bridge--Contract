@@ -8136,6 +8136,15 @@ pub struct MetaFundParams {
 mod tests;
 
 #[cfg(test)]
+mod admin_auth_matrix_tests;
+
+#[cfg(test)]
+mod boundary_ledger_tests;
+
+#[cfg(test)]
+mod relayer_quorum_fuzz_tests;
+
+#[cfg(test)]
 mod overflow_accumulator_tests;
 
 #[cfg(test)]
