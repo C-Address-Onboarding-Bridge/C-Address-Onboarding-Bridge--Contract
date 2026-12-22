@@ -1840,6 +1840,53 @@ describe("OnboardingBridgeSDK", () => {
       );
       expect(mockProvider.getAccount).not.toHaveBeenCalled();
     });
+
+    it("includes a status-derived error when sendTransaction returns a non-PENDING status with no message (issue #1155)", async () => {
+      mockProvider.sendTransaction.mockResolvedValue({
+        hash: "err",
+        status: "ERROR",
+      });
+
+      const result = await sdk.fundCrosschain(
+        {
+          chainId: 1,
+          txHash: "ab".repeat(32),
+          target: MOCK_ADDRESS,
+          asset: MOCK_ASSET,
+          amount: "1000",
+          sigs: [MOCK_SIG],
+        },
+        mockKeypair,
+      );
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toBe("sendTransaction returned ERROR");
+    });
+  });
+
+  describe("confirmTransaction", () => {
+    it("returns success once the transaction is confirmed on chain (issue #1153)", async () => {
+      mockProvider.getTransaction.mockResolvedValue({ status: "SUCCESS" });
+
+      const result = await sdk.confirmTransaction("mock_tx_hash");
+
+      expect(result).toEqual({ hash: "mock_tx_hash", status: "success" });
+      expect(mockProvider.getTransaction).toHaveBeenCalledWith("mock_tx_hash");
+    });
+
+    it("returns failed when the transaction applied but failed on chain", async () => {
+      mockProvider.getTransaction.mockResolvedValue({ status: "FAILED" });
+
+      const result = await sdk.confirmTransaction("mock_tx_hash");
+
+      expect(result.status).toBe("failed");
+      expect(result.error).toMatch(/failed on chain/);
+    });
+
+    // Note: NOT_FOUND is deliberately not covered here — `pollTransaction`
+    // retries it in a real (non-fake-timer) setTimeout loop for up to
+    // `config.timeout + 10` seconds, and this file has no established fake-
+    // timer convention to exercise that path quickly without a slow test.
   });
 
   describe("addRelayer", () => {

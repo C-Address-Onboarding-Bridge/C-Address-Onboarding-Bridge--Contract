@@ -3511,12 +3511,50 @@ export class OnboardingBridgeSDK {
             () => this.provider.sendTransaction(preparedTx),
           );
 
-          return { hash: response.hash, status: response.status === 'PENDING' ? 'pending' : 'failed' };
+          // `sendTransaction` returning anything other than PENDING (e.g. an
+          // ERROR status from a sequence-number collision) carries no thrown
+          // exception and no message by default — see issue #1155. Surface
+          // at least the raw status so this doesn't collapse into an
+          // information-free "unknown contract error" downstream.
+          return {
+            hash: response.hash,
+            status: response.status === 'PENDING' ? 'pending' : 'failed',
+            ...(response.status !== 'PENDING' ? { error: `sendTransaction returned ${response.status}` } : {}),
+          };
         } catch (error: any) {
           return { hash: '', status: 'failed', error: error.message || 'Unknown error' };
         }
       },
     );
+  }
+
+  /**
+   * Poll an already-submitted transaction until it reaches real ledger
+   * finality. `fundCrosschain` (and every other mutating method) returns
+   * `'pending'` as soon as Soroban RPC accepts the transaction into its
+   * submission queue — that is NOT the same as the transaction having
+   * actually applied (see issue #1153). It can still fail once applied (a
+   * drained reserve, a sequence collision, exceeded resource/fee limits) or
+   * expire without ever being included.
+   *
+   * Callers that must know the real outcome before treating an action as
+   * done — for example, the relayer deciding whether it is safe to mark a
+   * cross-chain nonce as processed — should call this with the `hash` from
+   * a `'pending'` result and only treat `'success'` as final.
+   *
+   * @param hash - The transaction hash returned by the original submission.
+   * @param contractMethod - Optional label passed through to observability hooks.
+   */
+  async confirmTransaction(hash: string, contractMethod?: string): Promise<ConfirmedTransactionResult<{}>> {
+    try {
+      const response = await this.pollTransaction(hash, contractMethod);
+      if (response.status === 'FAILED') {
+        return { hash, status: 'failed', error: `Transaction ${hash} failed on chain` };
+      }
+      return { hash, status: 'success' };
+    } catch (error: any) {
+      return { hash, status: 'failed', error: error.message || 'Failed while waiting for transaction confirmation' };
+    }
   }
 
   /**
