@@ -368,7 +368,7 @@ Each test set fails if its target function's body is removed.
 
 1. Build WASM:
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 2. Create `deploy-config.json`:
@@ -379,7 +379,7 @@ cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
   "adminSecretKey": "S...",
   "feeCollectorPublicKey": "G...",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 ```
 
@@ -440,19 +440,19 @@ Fees accumulate in the contract and are withdrawn by the fee collector.
   - Hosted: [Ankr](https://www.ankr.com/rpc/stellar/), [NOWNodes](https://nownodes.io/), or a dedicated provider
 - **Admin keypair**: A dedicated keypair for contract administration. Never reuse a hot wallet. Store the secret key in a secrets manager (AWS Secrets Manager, HashiCorp Vault, etc.).
 - **Fee collector keypair**: A separate keypair from admin, used only for fee withdrawals.
-- **Rust + wasm32 target**: `rustup target add wasm32-unknown-unknown`
+- **Rust + wasm32 target**: `rustup target add wasm32v1-none`
 
 ### Step-by-Step Deployment
 
 #### 1. Build the WASM
 
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 The compiled artifact will be at:
 ```
-target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 #### 2. Install WASM on the Network
@@ -463,7 +463,7 @@ Upload the compiled WASM bytecode to Stellar. This is separate from creating a c
 stellar contract install \
   --network mainnet \
   --source admin-keypair \
-  --wasm target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+  --wasm target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 This prints a `wasm_hash` — save it, you'll need it for instantiation and future upgrades.
@@ -504,7 +504,7 @@ Alternatively, use the deploy script which handles steps 2–3 in one command:
   "adminSecretKey": "<loaded from secrets manager, not hardcoded>",
   "feeCollectorPublicKey": "G...",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 
 npx ts-node scripts/deploy.ts all
@@ -547,13 +547,23 @@ import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 const server = new rpc.Server(process.env.RPC_URL!);
 
 async function pollEvents(contractId: string, cursor = 'now') {
+  // Soroban RPC requires startLedger when no cursor is given — it does not
+  // default to "current ledger" when both are omitted. On the first poll
+  // (cursor still 'now'), resolve the current ledger via getLatestLedger().
+  const startLedger =
+    cursor === 'now' ? (await server.getLatestLedger()).sequence : undefined;
+
   const { events } = await server.getEvents({
-    startLedger: cursor === 'now' ? undefined : Number(cursor),
+    startLedger,
+    cursor: cursor === 'now' ? undefined : cursor,
     filters: [
       {
         type: 'contract',
         contractIds: [contractId],
-        topics: [['*']],
+        // No topic filter: a single-segment wildcard (`[['*']]`) only
+        // matches events with exactly one topic and silently drops every
+        // multi-topic bridge event (e.g. CAddressFunded has 4 topics).
+        // Filtering by contractIds alone is sufficient here.
       },
     ],
     limit: 100,

@@ -96,14 +96,15 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
-          targets: wasm32-unknown-unknown,wasm32v1-none
+          # Issue #1161: wasm32-unknown-unknown is not a valid Soroban
+          # deployment target -- with Rust 1.82+ it enables reference-types
+          # and multi-value WASM features the Soroban VM does not support
+          # (soroban-sdk's own build.rs says so). wasm32v1-none below is the
+          # only target this job (and the rest of the pipeline) builds for.
+          targets: wasm32v1-none
 
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
-
-      # Build the legacy WASM artifact used by the hash check and upload step.
-      - name: Build WASM (wasm32-unknown-unknown)
-        run: cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
 
       # Fast fail on type errors (including the test target) before paying for
       # a full release build. A red main here is exactly what this job exists
@@ -139,8 +140,20 @@ jobs:
       # which is pulled in as a #[cfg(test)] module), so it can pass while the
       # test target is completely broken. `cargo test` is the only thing that
       # actually compiles and runs the suite.
+      #
+      # The lib unit tests and the `gas_benchmark` integration test are run
+      # as separate invocations (not one combined `cargo test`) so the lib
+      # suite's own "test result:" line lands alone in
+      # contract_test_output.txt. gas_benchmark currently has exactly one
+      # #[test], and it's #[ignore]d, so a combined run's LAST "test result:"
+      # line was always gas_benchmark's "0 passed; 0 failed; 1 ignored" --
+      # never the real lib suite's count -- which silently defeated the
+      # shrinking-suite guard below.
       - name: Run contract tests
-        run: set -o pipefail; cargo test -p onboarding-bridge --features testutils 2>&1 | tee contract_test_output.txt
+        run: set -o pipefail; cargo test -p onboarding-bridge --features testutils --lib 2>&1 | tee contract_test_output.txt
+
+      - name: Run gas benchmark integration test
+        run: set -o pipefail; cargo test -p onboarding-bridge --features testutils --test gas_benchmark 2>&1 | tee gas_benchmark_test_output.txt
 
       # Surfaces the pass/fail count in the job summary so a suite that
       # silently shrinks (fewer tests collected, not just fewer passing) is
@@ -270,11 +283,16 @@ jobs:
           name: bench-results
           path: bench_results.txt
 
+      # Issue #1161: upload the canonical wasm32v1-none artifact (the one
+      # wasm_hash.txt/registry/releases.json actually describe), not the
+      # wasm32-unknown-unknown build -- uploading the wrong target made this
+      # "downloadable contract" artifact one that could never match any
+      # verified release.
       - name: Upload WASM artifact
         uses: actions/upload-artifact@v4
         with:
           name: onboarding-bridge-wasm
-          path: target/wasm32-unknown-unknown/release/*.wasm
+          path: target/wasm32v1-none/release/*.wasm
 
   contract-compatibility:
     name: Contract Compatibility (Soroban SDK ${{ matrix.soroban-sdk-version }}.x)
