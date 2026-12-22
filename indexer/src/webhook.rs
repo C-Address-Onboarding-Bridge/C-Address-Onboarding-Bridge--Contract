@@ -905,6 +905,7 @@ mod tests {
             tx_hash: "aabbccdd".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         };
         db.insert_event(&event).await.expect("insert event");
         db.queue_webhook_deliveries(&event)
@@ -1037,6 +1038,7 @@ mod tests {
             tx_hash: "deadbeef".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         };
         db.insert_event(&event).await.expect("insert event");
         db.queue_webhook_deliveries(&event)
@@ -1113,6 +1115,7 @@ mod tests {
             tx_hash: "feedface".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         };
         db.insert_event(&event).await.expect("insert event");
         db.queue_webhook_deliveries(&event).await.expect("queue");
@@ -1161,6 +1164,7 @@ mod tests {
             tx_hash: "cafebabe".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         };
         db.insert_event(&event).await.expect("insert event");
         db.queue_webhook_deliveries(&event)
@@ -1284,6 +1288,7 @@ mod tests {
             tx_hash: "deadc0de".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         };
         db.insert_event(&event).await.expect("insert event");
         db.queue_webhook_deliveries(&event)
@@ -1417,6 +1422,7 @@ mod tests {
             tx_hash: "abcd".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         };
         db.insert_event(&event).await.unwrap();
 

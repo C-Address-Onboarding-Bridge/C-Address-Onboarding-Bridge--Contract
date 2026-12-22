@@ -28,10 +28,13 @@ Split key custody from the relayer process:
   and exposes only `POST /sign`. Each signing operator runs their own
   instance, on infrastructure they control, and gives the main relayer their
   service's URL (`RELAYER_SIGNER_URLS`, comma-separated, in the same order as
-  the on-chain relayer registration) and the matching public keys
-  (`RELAYER_SIGNER_PUBKEYS`, in the same order). The relayer checks each
-  response against its configured key and verifies the Ed25519 signature
-  locally before counting it toward the threshold.
+  the on-chain relayer registration), the matching public keys
+  (`RELAYER_SIGNER_PUBKEYS`, in the same order), and that service's bearer
+  token (`RELAYER_SIGNER_AUTH_TOKENS`, same order, matching that signer's own
+  `SIGNER_AUTH_TOKEN`). The relayer sends `Authorization: Bearer <token>` on
+  every `/sign` call, and checks each response against its configured key and
+  verifies the Ed25519 signature locally before counting it toward the
+  threshold.
 - `{ privateKey }` nodes remain supported for local development only. The
   `RelayerService` constructor logs a loud warning whenever more than one
   in-process key is configured, since that's exactly the setup this ADR
@@ -41,8 +44,16 @@ Split key custody from the relayer process:
 
 | Component | Holds | Compromise blast radius |
 |---|---|---|
-| Main relayer process | Submitter's Stellar secret key, event-listener state, no relayer signing keys (in the `signerUrl` configuration) | Can watch chains and *request* signatures, but cannot forge one alone; still needs `threshold` independent signer services to cooperate |
-| Each signer service | Exactly one relayer's Ed25519 seed | Yields at most 1 of N signatures — matches the threshold's intended guarantee |
+| Main relayer process | Submitter's Stellar secret key, event-listener state, no relayer signing keys (in the `signerUrl` configuration) | Can watch chains and *request* signatures for a `(chainId, txHash)` it has not already gotten signed for a different target/asset/amount, but still needs `threshold` independent signer services to each independently agree to sign it — see the caveat below on what "agree" actually checks |
+| Each signer service | Exactly one relayer's Ed25519 seed | Yields at most 1 of N signatures — matches the threshold's intended guarantee, bounded further by `SIGNER_MAX_AMOUNT` if configured |
+
+Before issue #1152's fix, "cannot forge one alone" in the row above was not
+actually true: every signer would sign whatever hash it was handed, so a
+compromised relayer process could single-handedly obtain a full `threshold`
+of signatures for an entirely fabricated event. The fix makes each signer
+recompute the hash from structured fields and apply the bounds described
+below, which is real defense-in-depth, but it is **not** full independent
+verification — see "Remaining follow-up" for exactly what gap is left.
 
 This is deliberately analogous to `ADR-003`'s role separation: splitting one
 powerful actor into narrowly-scoped ones so a single compromise doesn't grant
@@ -58,12 +69,28 @@ full production-grade isolation. Left for later work:
   authentication. It must be placed behind mTLS or a private network
   (VPN/allow-listed security group) before being exposed to anything other
   than a trusted operator's own infrastructure.
-- **Signer-side threshold-request validation.** The signer currently signs
-  whatever payload hash it's asked to sign. A production signer should
-  independently re-derive the payload hash from the raw event (chain id, tx
-  hash, target, asset, amount) and refuse to sign hashes it can't recompute
-  and verify are for a known, whitelisted asset/target — so a compromised
-  relayer process can't get a signer to blindly sign an attacker-chosen hash.
+- **Signer-side threshold-request validation — partially addressed (issue
+  #1152).** The signer no longer accepts a bare pre-computed hash: it
+  receives the structured event fields (chain id, tx hash, target, asset,
+  amount) and independently recomputes the payload hash itself via
+  `relayer/payload.ts`'s `computePayloadHash`, the same function the main
+  relayer uses, before signing. It also refuses a request whose amount
+  exceeds an optional configured `SIGNER_MAX_AMOUNT`, and refuses a request
+  that reuses an already-seen `(chainId, txHash)` with a *different*
+  target/asset/amount than what it signed for that pair before (an
+  identical retry is still allowed). This closes the most direct form of the
+  attack described above: an attacker can no longer hand every signer an
+  arbitrary hash and have it blindly signed.
+  **What this does not close:** the signer still has no independent way to
+  confirm that a claimed `(chainId, txHash)` actually happened on that
+  source chain, or that it really carries the claimed target/asset/amount —
+  it only checks internal consistency (the event is well-formed, within any
+  configured bound, and not a conflicting reuse of a hash it already signed
+  for). A relayer process compromised enough to fabricate a wholesale new
+  `(chainId, txHash)` it has never signed before, paired with a legitimate
+  target/asset/amount, is not caught by this fix. True independent
+  verification would mean giving each signer its own RPC client(s) for every
+  supported source chain — a materially larger change left for future work.
 - **True process/host isolation enforcement.** Nothing today prevents an
   operator from running all N signer services on one host — this ADR gives
   the *mechanism* for isolation, not a guarantee that operators use it.

@@ -2,8 +2,10 @@
   "network": "testnet",
   "rpcUrl": "https://soroban-testnet.stellar.org",
   "networkPassphrase": "Test SDF Network ; September 2015",
+  "contractId": "C...DEPLOYED_BRIDGE_CONTRACT",
   "adminSecretKey": "S...YOUR_ADMIN_SECRET_KEY",
+  "adminPublicKey": "G...YOUR_ADMIN_PUBLIC_KEY",
   "feeCollectorPublicKey": "G...YOUR_FEE_COLLECTOR_PUBLIC_KEY",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }

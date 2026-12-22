@@ -1269,7 +1269,7 @@ function withRpcRetry<T extends object>(
 ```
 Wraps an RPC provider in a transparent proxy so each method is retried under the policy matching its nature: read methods use `VIEW_RETRY_POLICY`, `sendTransaction` uses `STATE_CHANGING_RETRY_POLICY`, and anything else passes through untouched. Method signatures and return values are unchanged, so the proxy can replace the provider in place. The SDK applies this to its own RPC server automatically.
 - **Parameters**:
-  - `provider`: `T` — typically a `SorobanRpc.Server`.
+  - `provider`: `T` — typically an `rpc.Server`.
   - `options`: [`RpcRetryOptions`](#rpcretryoptions) (optional)
 - **Returns**: `T`
 
@@ -1302,6 +1302,7 @@ Computes the delay before a given retry. Without jitter the sequence is `base, b
 - **Example**:
 ```ts
 import { withRetry, withRpcRetry, isRetryableRpcError } from '@stellar/c-address-onboarding-bridge-sdk';
+import { rpc } from '@stellar/stellar-sdk';
 
 // Retry an arbitrary async operation.
 const data = await withRetry(() => fetch(url).then((r) => r.json()), {
@@ -1311,7 +1312,7 @@ const data = await withRetry(() => fetch(url).then((r) => r.json()), {
 });
 
 // Or wrap a whole RPC provider.
-const server = withRpcRetry(new SorobanRpc.Server(rpcUrl), { maxRetries: 4 });
+const server = withRpcRetry(new rpc.Server(rpcUrl), { maxRetries: 4 });
 
 if (!isRetryableRpcError(err)) throw err;
 ```
@@ -1777,10 +1778,10 @@ useEffect(() => {
 
 ### Common Error Scenarios & Solutions
 
-#### 1. `SlippageExceeded` Reverts
-- **Scenario**: A swap-and-bridge transaction using `fundCAddressWithSwap` fails on-chain.
+#### 1. `SlippageExceeded` Reverts (`BridgeErrorCode.SlippageExceeded`, contract error code 35)
+- **Scenario**: A swap-and-bridge transaction using `fundCAddressWithSwap` fails on-chain. The SDK result's `errorName` is `'SlippageExceeded'` and `errorCode` is `35` (see `BridgeErrorCode` / `parseContractError` in `errors.ts`).
 - **Cause**: The price of the asset fluctuated on the DEX, causing the post-fee output of the swap to drop below `minTargetAmount`.
-- **Solution**: Increase the `minTargetAmount` tolerance slightly (higher slippage allowance) or execute the swap in a less volatile window.
+- **Solution**: *Lower* the `minTargetAmount` tolerance slightly (i.e. allow more slippage — a lower `minTargetAmount` is easier for the swap's actual output to clear) or execute the swap in a less volatile window.
 
 #### 2. `Invalid account address` / `Invalid contract address`
 - **Scenario**: The SDK throws a validation error before submitting a transaction.

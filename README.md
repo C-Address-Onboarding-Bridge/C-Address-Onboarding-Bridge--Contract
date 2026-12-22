@@ -1,8 +1,25 @@
 # C-Address Onboarding Bridge
 
+## Blocklist reason codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Unspecified (legacy default) |
+| 1 | Compliance review |
+| 2 | Expired identity verification |
+| 3 | Suspected account compromise |
+| 4 | Operator policy restriction |
+| 5–4294967295 | Deployment-specific reason; document locally |
+
+Reasons are public numeric labels; never publish personal information in events.
+See [partner access and referral accounting](docs/implementation-notes/partner-access.md)
+for expiry, compatibility, and cumulative earnings semantics.
+
 [![Docs](https://img.shields.io/badge/docs-gh--pages-blue)](https://c-address-onboarding-bridge.github.io/C-Address-Onboarding-Bridge--Contract/)
 
 A Soroban smart contract + TypeScript SDK that lets anyone fund a Soroban smart account (C-address) directly — from a CEX withdrawal, a credit card, or an existing G-address — without the user needing to understand the underlying account model.
+
+See [Sponsored funding with fee-bump transactions](docs/fee-bump-funding.md) for the testnet walkthrough.
 
 ## Architecture
 
@@ -368,7 +385,7 @@ Each test set fails if its target function's body is removed.
 
 1. Build WASM:
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 2. Create `deploy-config.json`:
@@ -379,7 +396,7 @@ cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
   "adminSecretKey": "S...",
   "feeCollectorPublicKey": "G...",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 ```
 
@@ -440,19 +457,19 @@ Fees accumulate in the contract and are withdrawn by the fee collector.
   - Hosted: [Ankr](https://www.ankr.com/rpc/stellar/), [NOWNodes](https://nownodes.io/), or a dedicated provider
 - **Admin keypair**: A dedicated keypair for contract administration. Never reuse a hot wallet. Store the secret key in a secrets manager (AWS Secrets Manager, HashiCorp Vault, etc.).
 - **Fee collector keypair**: A separate keypair from admin, used only for fee withdrawals.
-- **Rust + wasm32 target**: `rustup target add wasm32-unknown-unknown`
+- **Rust + wasm32 target**: `rustup target add wasm32v1-none`
 
 ### Step-by-Step Deployment
 
 #### 1. Build the WASM
 
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 The compiled artifact will be at:
 ```
-target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 #### 2. Install WASM on the Network
@@ -463,7 +480,7 @@ Upload the compiled WASM bytecode to Stellar. This is separate from creating a c
 stellar contract install \
   --network mainnet \
   --source admin-keypair \
-  --wasm target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+  --wasm target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 This prints a `wasm_hash` — save it, you'll need it for instantiation and future upgrades.
@@ -504,7 +521,7 @@ Alternatively, use the deploy script which handles steps 2–3 in one command:
   "adminSecretKey": "<loaded from secrets manager, not hardcoded>",
   "feeCollectorPublicKey": "G...",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 
 npx ts-node scripts/deploy.ts all
@@ -512,7 +529,43 @@ npx ts-node scripts/deploy.ts all
 
 ### Post-Deployment Verification
 
-Confirm the contract is live and correctly initialized:
+Confirm the contract is live and correctly initialized with the automated
+configuration diff. This performs read-only simulations and exits non-zero on
+any difference, making it suitable for a release pipeline:
+
+```bash
+# Reads deploy-config.testnet.json (or deploy-config.json).
+npm run verify-deployment -- --network testnet
+
+# The same command works against a mainnet config.
+npm run verify-deployment -- --network mainnet
+```
+
+The verification config must add the deployed `contractId`; it may use
+`adminPublicKey`, or derive it from the existing `adminSecretKey`. Optional
+`assets`, `relayers`, and `limits` entries define the allowlisted assets,
+registered relayers, and configured limits to compare. A minimal example:
+
+```json
+{
+  "network": "testnet",
+  "contractId": "C...",
+  "adminPublicKey": "G...",
+  "feeCollectorPublicKey": "G...",
+  "feeBps": 50,
+  "assets": ["C..."],
+  "relayers": ["G..."],
+  "limits": {
+    "minimumAmount": "0",
+    "maxWithdrawPerTx": "0",
+    "maxWithdrawPerWindow": "0",
+    "relayerThreshold": 1,
+    "assetMinimumAmounts": { "C...": "0" }
+  }
+}
+```
+
+For an ad-hoc manual spot-check, the SDK can also query individual values:
 
 ```ts
 import { OnboardingBridgeSDK } from '@stellar/c-address-onboarding-bridge-sdk';
@@ -547,13 +600,23 @@ import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 const server = new rpc.Server(process.env.RPC_URL!);
 
 async function pollEvents(contractId: string, cursor = 'now') {
+  // Soroban RPC requires startLedger when no cursor is given — it does not
+  // default to "current ledger" when both are omitted. On the first poll
+  // (cursor still 'now'), resolve the current ledger via getLatestLedger().
+  const startLedger =
+    cursor === 'now' ? (await server.getLatestLedger()).sequence : undefined;
+
   const { events } = await server.getEvents({
-    startLedger: cursor === 'now' ? undefined : Number(cursor),
+    startLedger,
+    cursor: cursor === 'now' ? undefined : cursor,
     filters: [
       {
         type: 'contract',
         contractIds: [contractId],
-        topics: [['*']],
+        // No topic filter: a single-segment wildcard (`[['*']]`) only
+        // matches events with exactly one topic and silently drops every
+        // multi-topic bridge event (e.g. CAddressFunded has 4 topics).
+        // Filtering by contractIds alone is sufficient here.
       },
     ],
     limit: 100,
