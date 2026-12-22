@@ -61,7 +61,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, panic_with_error, token, Address, Bytes,
-    BytesN, Env, IntoVal, Map, Val, Vec,
+    BytesN, Env, IntoVal, Map, Val, Vec, String,
 };
 
 // ---------------------------------------------------------------------------
@@ -229,6 +229,12 @@ pub enum DataKey {
     Blocked(Address),
     Allowlisted(Address),
     AllowlistMode,
+    CommitRevealDelay,
+    CommitmentDelay(u64),
+    OwnerIndexCount(bool, Address),
+    OwnerIndexSlot(bool, Address, u32),
+    OwnerIndexPosition(bool, u64),
+    AssetMetadata(Address),
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
     AssetFeeCap(Address),
@@ -839,9 +845,82 @@ fn next_timelock_id(env: &Env) -> u64 {
 }
 
 fn save_timelock_entry(env: &Env, id: u64, entry: &TimelockEntry) {
+    if let Some(previous) = read_timelock_entry(env, id) {
+        if previous.target != entry.target || entry.claimed || entry.cancelled {
+            remove_owner_index(env, true, id);
+        }
+    }
+    if !entry.claimed && !entry.cancelled { add_owner_index(env, true, &entry.target, id); }
     env.storage()
         .persistent()
         .set(&DataKey::Timelock(id), entry);
+    extend_persistent_key(env, &DataKey::Timelock(id), read_max_persistent_ttl(env));
+}
+
+const OWNER_PAGE_CAP: u32 = 10;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AssetMetadata {
+    pub symbol: String,
+    pub decimals: u32,
+}
+
+// Stable slots avoid rewriting a user's entire history. Deletion leaves a
+// tombstone: pagination advances by slots scanned, not returned record count.
+fn add_owner_index(env: &Env, timelock: bool, owner: &Address, id: u64) {
+    let position = DataKey::OwnerIndexPosition(timelock, id);
+    if env.storage().persistent().has(&position) {
+        touch_owner_index(env, timelock, id, read_max_persistent_ttl(env));
+        return;
+    }
+    let count_key = DataKey::OwnerIndexCount(timelock, owner.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    let next = count.checked_add(1).unwrap_or_else(|| panic_with_error!(env, BridgeError::Overflow));
+    let slot = DataKey::OwnerIndexSlot(timelock, owner.clone(), count);
+    env.storage().persistent().set(&count_key, &next);
+    env.storage().persistent().set(&slot, &id);
+    env.storage().persistent().set(&position, &(owner.clone(), count));
+    for key in [count_key, slot, position] {
+        extend_persistent_key(env, &key, read_max_persistent_ttl(env));
+    }
+}
+
+fn touch_owner_index(env: &Env, timelock: bool, id: u64, ttl: u32) {
+    let position = DataKey::OwnerIndexPosition(timelock, id);
+    if let Some((owner, slot)) = env.storage().persistent().get::<_, (Address, u32)>(&position) {
+        for key in [position, DataKey::OwnerIndexCount(timelock, owner.clone()),
+            DataKey::OwnerIndexSlot(timelock, owner, slot)] {
+            if env.storage().persistent().has(&key) { extend_persistent_key(env, &key, ttl); }
+        }
+    }
+}
+
+fn remove_owner_index(env: &Env, timelock: bool, id: u64) {
+    let key = DataKey::OwnerIndexPosition(timelock, id);
+    if let Some((owner, slot)) = env.storage().persistent().get::<_, (Address, u32)>(&key) {
+        env.storage().persistent().remove(&DataKey::OwnerIndexSlot(timelock, owner, slot));
+        env.storage().persistent().remove(&key);
+    }
+}
+
+fn owner_index_ids(env: &Env, timelock: bool, owner: &Address, start: u32, limit: u32) -> Vec<u64> {
+    let count_key = DataKey::OwnerIndexCount(timelock, owner.clone());
+    let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+    let ttl = read_max_persistent_ttl(env);
+    if env.storage().persistent().has(&count_key) { extend_persistent_key(env, &count_key, ttl); }
+    let end = start.saturating_add(limit.min(OWNER_PAGE_CAP)).min(count);
+    let mut ids = Vec::new(env);
+    for i in start..end {
+        let slot = DataKey::OwnerIndexSlot(timelock, owner.clone(), i);
+        if let Some(id) = env.storage().persistent().get::<_, u64>(&slot) {
+            extend_persistent_key(env, &slot, ttl);
+            let position = DataKey::OwnerIndexPosition(timelock, id);
+            if env.storage().persistent().has(&position) { extend_persistent_key(env, &position, ttl); }
+            ids.push_back(id);
+        }
+    }
+    ids
 }
 
 fn read_timelock_entry(env: &Env, id: u64) -> Option<TimelockEntry> {
@@ -1945,9 +2024,15 @@ fn next_commitment_id(env: &Env) -> u64 {
 }
 
 fn save_commitment(env: &Env, id: u64, entry: &CommitmentEntry) {
+    if entry.revealed {
+        remove_owner_index(env, false, id);
+        env.storage().persistent().remove(&DataKey::CommitmentDelay(id));
+    }
+    else { add_owner_index(env, false, &entry.source, id); }
     env.storage()
         .persistent()
         .set(&DataKey::Commitment(id), entry);
+    extend_persistent_key(env, &DataKey::Commitment(id), read_max_persistent_ttl(env));
 }
 
 fn read_commitment(env: &Env, id: u64) -> Option<CommitmentEntry> {
@@ -4505,6 +4590,7 @@ impl OnboardingBridge {
         consume_nonce(&env, &admin, nonce)?;
         extend_instance_ttl(&env);
         let was_present = set_asset_whitelisted(&env, &asset, false);
+        env.storage().persistent().remove(&DataKey::AssetMetadata(asset.clone()));
         env.events().publish(("AssetRemoved",), (admin, asset, was_present));
         Ok(())
     }
@@ -5792,6 +5878,7 @@ impl OnboardingBridge {
         }
         let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
         let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
+        touch_owner_index(&env, true, id, max_ttl);
         env.events()
             .publish(("TimelockTtlExtended",), (id, actual_ttl));
         Ok(())
@@ -5826,6 +5913,9 @@ impl OnboardingBridge {
         }
         let max_ttl = persistent_ttl_request(ttl, read_max_persistent_ttl(&env))?;
         let actual_ttl = extend_persistent_key(&env, &key, max_ttl);
+        touch_owner_index(&env, false, id, max_ttl);
+        let delay = DataKey::CommitmentDelay(id);
+        if env.storage().persistent().has(&delay) { extend_persistent_key(&env, &delay, max_ttl); }
         env.events()
             .publish(("CommitmentTtlExtended",), (id, actual_ttl));
         Ok(())
@@ -6248,6 +6338,11 @@ impl OnboardingBridge {
 
         let id = next_commitment_id(&env);
         let committed_at_ledger = env.ledger().sequence();
+        let delay: u32 = env.storage().instance().get(&DataKey::CommitRevealDelay)
+            .unwrap_or(COMMIT_REVEAL_MIN_DELAY_LEDGERS);
+        let delay_key = DataKey::CommitmentDelay(id);
+        env.storage().persistent().set(&delay_key, &delay);
+        extend_persistent_key(&env, &delay_key, read_max_persistent_ttl(&env));
 
         save_commitment(
             &env,
@@ -6334,7 +6429,8 @@ impl OnboardingBridge {
         if env.ledger().sequence()
             < entry
                 .committed_at_ledger
-                .saturating_add(COMMIT_REVEAL_MIN_DELAY_LEDGERS)
+                .saturating_add(env.storage().persistent().get(&DataKey::CommitmentDelay(commitment_id))
+                    .unwrap_or(COMMIT_REVEAL_MIN_DELAY_LEDGERS))
         {
             return Err(BridgeError::CommitmentNotMatured);
         }
@@ -6425,6 +6521,8 @@ impl OnboardingBridge {
         }
 
         entry.source.require_auth();
+        remove_owner_index(&env, false, commitment_id);
+        env.storage().persistent().remove(&DataKey::CommitmentDelay(commitment_id));
         env.storage()
             .persistent()
             .remove(&DataKey::Commitment(commitment_id));
@@ -6441,6 +6539,131 @@ impl OnboardingBridge {
     /// * [`BridgeError::CommitmentNotFound`] — No entry for `id`.
     pub fn query_commitment(env: Env, id: u64) -> Result<CommitmentEntry, BridgeError> {
         read_commitment(&env, id).ok_or(BridgeError::CommitmentNotFound)
+    }
+
+    pub fn set_commit_reveal_delay(env: Env, ledgers: u32) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        read_admin(&env).require_auth();
+        if ledgers < 1 || ledgers > 17_280 { return Err(BridgeError::InvalidAmount); }
+        env.storage().instance().set(&DataKey::CommitRevealDelay, &ledgers);
+        extend_instance_ttl(&env);
+        env.events().publish(("CommitRevealDelaySet",), ledgers);
+        Ok(())
+    }
+
+    pub fn query_commit_reveal_delay(env: Env) -> u32 {
+        env.storage().instance().get(&DataKey::CommitRevealDelay).unwrap_or(COMMIT_REVEAL_MIN_DELAY_LEDGERS)
+    }
+
+    pub fn query_timelocked_by_beneficiary(env: Env, addr: Address, start: u32, limit: u32) -> Vec<(u64, TimelockEntry)> {
+        let mut result = Vec::new(&env);
+        for id in owner_index_ids(&env, true, &addr, start, limit).iter() {
+            if let Some(entry) = read_timelock_entry(&env, id) {
+                if entry.target == addr && !entry.claimed && !entry.cancelled {
+                    extend_persistent_key(&env, &DataKey::Timelock(id), read_max_persistent_ttl(&env));
+                    result.push_back((id, entry));
+                }
+            }
+        }
+        result
+    }
+
+    pub fn query_commitments_by_source(env: Env, source: Address, start: u32, limit: u32) -> Vec<(u64, CommitmentEntry)> {
+        let mut result = Vec::new(&env);
+        for id in owner_index_ids(&env, false, &source, start, limit).iter() {
+            if let Some(entry) = read_commitment(&env, id) {
+                if entry.source == source && !entry.revealed {
+                    let ttl = read_max_persistent_ttl(&env);
+                    extend_persistent_key(&env, &DataKey::Commitment(id), ttl);
+                    let delay = DataKey::CommitmentDelay(id);
+                    if env.storage().persistent().has(&delay) { extend_persistent_key(&env, &delay, ttl); }
+                    result.push_back((id, entry));
+                }
+            }
+        }
+        result
+    }
+
+    /// Scan until this slot count, advancing by min(requested limit, 10).
+    pub fn query_owner_index_slots(env: Env, timelocks: bool, owner: Address) -> u32 {
+        env.storage().persistent().get(&DataKey::OwnerIndexCount(timelocks, owner)).unwrap_or(0)
+    }
+
+    /// Bounded, permissionless backfill for entries created before the indexes.
+    pub fn index_existing_entries(env: Env, timelocks: bool, ids: Vec<u64>) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if ids.len() > OWNER_PAGE_CAP { return Err(BridgeError::InvalidAmount); }
+        for id in ids.iter() {
+            if timelocks {
+                let entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
+                if !entry.claimed && !entry.cancelled { save_timelock_entry(&env, id, &entry); }
+            } else {
+                let entry = read_commitment(&env, id).ok_or(BridgeError::CommitmentNotFound)?;
+                if !entry.revealed { save_commitment(&env, id, &entry); }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn transfer_timelocked(env: Env, id: u64, new_beneficiary: Address) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        check_recovery_allowed(&env)?;
+        let mut entry = read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)?;
+        if entry.claimed || entry.cancelled || entry.claimed_amount > 0 { return Err(BridgeError::Unauthorized); }
+        entry.target.require_auth();
+        check_access(&env, &new_beneficiary)?;
+        let old = entry.target.clone();
+        entry.target = new_beneficiary.clone();
+        save_timelock_entry(&env, id, &entry);
+        extend_instance_ttl(&env);
+        env.events().publish(("TimelockBeneficiaryTransferred", old, new_beneficiary), id);
+        Ok(())
+    }
+
+    pub fn purge_expired_commitment(env: Env, id: u64) -> Result<(), BridgeError> {
+        let _guard = ReentrancyGuard::enter(&env)?;
+        check_initialized(&env)?;
+        let entry = read_commitment(&env, id).ok_or(BridgeError::CommitmentNotFound)?;
+        if entry.revealed { return Err(BridgeError::CommitmentAlreadyRevealed); }
+        if env.ledger().timestamp() <= entry.deadline { return Err(BridgeError::CommitmentNotMatured); }
+        remove_owner_index(&env, false, id);
+        env.storage().persistent().remove(&DataKey::CommitmentDelay(id));
+        env.storage().persistent().remove(&DataKey::Commitment(id));
+        extend_instance_ttl(&env);
+        env.events().publish(("CommitmentPurged",), (id, entry.source));
+        Ok(())
+    }
+
+    pub fn add_asset_with_metadata(env: Env, asset: Address, metadata: Option<AssetMetadata>, nonce: Option<u64>) -> Result<(), BridgeError> {
+        Self::add_asset(env.clone(), asset.clone(), nonce)?;
+        if let Some(value) = metadata { Self::set_asset_metadata(env, asset, Some(value))?; }
+        Ok(())
+    }
+
+    pub fn set_asset_metadata(env: Env, asset: Address, metadata: Option<AssetMetadata>) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        read_admin(&env).require_auth();
+        check_asset_whitelisted(&env, &asset)?;
+        let key = DataKey::AssetMetadata(asset.clone());
+        if let Some(value) = &metadata {
+            if value.symbol.len() == 0 || value.symbol.len() > 32 || value.decimals > 18 {
+                return Err(BridgeError::InvalidAmount);
+            }
+            env.storage().persistent().set(&key, value);
+            extend_persistent_key(&env, &key, read_max_persistent_ttl(&env));
+        } else { env.storage().persistent().remove(&key); }
+        extend_instance_ttl(&env);
+        env.events().publish(("AssetMetadataSet", asset), metadata);
+        Ok(())
+    }
+
+    pub fn query_asset_metadata(env: Env, asset: Address) -> Option<AssetMetadata> {
+        if !is_asset_whitelisted(&env, &asset) { return None; }
+        let key = DataKey::AssetMetadata(asset);
+        let metadata = env.storage().persistent().get(&key);
+        if env.storage().persistent().has(&key) { extend_persistent_key(&env, &key, read_max_persistent_ttl(&env)); }
+        metadata
     }
 
     // -----------------------------------------------------------------------
