@@ -234,6 +234,8 @@ pub enum DataKey {
     ReferrerRate(Address),
     ReferralEarnings(Address, Address),
     AllowlistMode,
+    FeeHoliday,
+    Guardian,
     AssetWhitelist,
     SourceDailyLimit(Address, Address),
     // Issue #1163: global per-asset daily outflow cap, enforced in addition
@@ -1150,6 +1152,17 @@ fn save_fee_bps(env: &Env, fee_bps: &u32) {
 
 fn read_fee_bps(env: &Env) -> u32 {
     read_bridge_config(env).fee_bps
+}
+
+fn apply_fee_holiday(env: &Env, bps: u32) -> u32 {
+    let window: Option<(u64, u64, u32)> = env.storage().instance().get(&DataKey::FeeHoliday);
+    if let Some((start, end, discount)) = window {
+        let now = env.ledger().timestamp();
+        if now >= start && now < end {
+            return ((bps as u64 * (10_000 - discount) as u64) / 10_000) as u32;
+        }
+    }
+    bps
 }
 
 fn read_initialized(env: &Env) -> bool {
@@ -2150,7 +2163,7 @@ fn get_effective_fee_bps(env: &Env, asset: &Address, global_fee_bps: u32) -> u32
         return 0;
     }
     let cap = read_asset_fee_cap(env, asset);
-    global_fee_bps.min(cap)
+    apply_fee_holiday(env, global_fee_bps.min(cap))
 }
 
 // --- Fee tier helpers ---
@@ -2941,6 +2954,41 @@ impl OnboardingBridge {
             .publish(("FeeBpsChanged", old_fee_bps, new_fee_bps), (admin,));
 
         Ok(())
+    }
+
+    /// Discount the effective fee during [start, end). 10,000 bps is fee-free.
+    /// One scheduled window is supported; clear it explicitly before replacement.
+    pub fn set_fee_holiday(env: Env, start: u64, end: u64, discount_bps: u32) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if start >= end || end <= env.ledger().timestamp() {
+            return Err(BridgeError::InvalidReleaseTime);
+        }
+        if discount_bps > 10_000 { return Err(BridgeError::FeeTooHigh); }
+        let previous: Option<(u64, u64, u32)> = env.storage().instance().get(&DataKey::FeeHoliday);
+        if let Some((_, old_end, _)) = previous {
+            if old_end > env.ledger().timestamp() { return Err(BridgeError::Unauthorized); }
+        }
+        env.storage().instance().set(&DataKey::FeeHoliday, &(start, end, discount_bps));
+        extend_instance_ttl(&env);
+        env.events().publish(("FeeHolidaySet",), (admin, start, end, discount_bps));
+        Ok(())
+    }
+
+    pub fn clear_fee_holiday(env: Env) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        env.storage().instance().remove(&DataKey::FeeHoliday);
+        extend_instance_ttl(&env);
+        env.events().publish(("FeeHolidayCleared",), (admin,));
+        Ok(())
+    }
+
+    pub fn query_fee_holiday(env: Env) -> Option<(u64, u64, u32)> {
+        env.storage().instance().get(&DataKey::FeeHoliday)
     }
 
     /// Sets a maximum daily transfer limit for a specific `(source, asset)` pair.
@@ -4230,7 +4278,7 @@ impl OnboardingBridge {
     /// // assert_eq!(net, 990i128);
     /// ```
     pub fn query_calculate_fee(env: Env, gross_amount: i128) -> Result<(i128, i128), BridgeError> {
-        let fee_bps = read_fee_bps(&env);
+        let fee_bps = apply_fee_holiday(&env, read_fee_bps(&env));
         let fee = calculate_fee(gross_amount, fee_bps)?;
         let net = safe_math::safe_sub(gross_amount, fee)?;
         Ok((fee, net))
@@ -4413,6 +4461,35 @@ impl OnboardingBridge {
         extend_instance_ttl(&env);
 
         env.events().publish(("ContractPaused",), (admin,));
+        Ok(())
+    }
+
+    /// Rotate or remove the emergency pause-only identity.
+    pub fn set_guardian(env: Env, guardian: Option<Address>) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        let admin = read_admin(&env);
+        admin.require_auth();
+        if let Some(address) = &guardian {
+            env.storage().instance().set(&DataKey::Guardian, address);
+        } else {
+            env.storage().instance().remove(&DataKey::Guardian);
+        }
+        extend_instance_ttl(&env);
+        env.events().publish(("GuardianChanged",), (admin, guardian));
+        Ok(())
+    }
+
+    /// Separate entrypoint preserves the existing admin pause ABI.
+    pub fn guardian_pause(env: Env) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        let guardian: Address = env.storage().instance().get(&DataKey::Guardian)
+            .ok_or(BridgeError::Unauthorized)?;
+        guardian.require_auth();
+        set_paused(&env, true);
+        extend_instance_ttl(&env);
+        env.events().publish(("GuardianPaused",), (guardian,));
         Ok(())
     }
 

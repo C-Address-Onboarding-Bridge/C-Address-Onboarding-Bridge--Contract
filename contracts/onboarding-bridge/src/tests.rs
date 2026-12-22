@@ -25,6 +25,61 @@ fn register_all_contracts_mocked(env: &Env) -> (Address, Address) {
     register_all_contracts(env)
 }
 
+#[test]
+fn holiday_fee_expires_without_admin_transaction() {
+    let env = Env::default();
+    let (id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &id);
+    let (admin, _, collector) = create_test_users(&env);
+    bridge.initialize(&admin, &collector, &100, &None);
+    bridge.set_fee_holiday(&10, &20, &5000);
+    env.ledger().set_timestamp(9);
+    assert_eq!(bridge.query_calculate_fee(&10000).0, 100);
+    env.ledger().set_timestamp(10);
+    assert_eq!(bridge.query_calculate_fee(&10000).0, 50);
+    assert_eq!(bridge.try_set_fee_holiday(&15, &25, &10000), Err(Ok(BridgeError::Unauthorized)));
+    env.ledger().set_timestamp(20);
+    assert_eq!(bridge.query_calculate_fee(&10000).0, 100);
+    bridge.clear_fee_holiday();
+    assert_eq!(bridge.query_fee_holiday(), None);
+}
+
+#[test]
+fn guardian_can_pause_and_be_removed() {
+    let env = Env::default();
+    let (id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &id);
+    let (admin, guardian, collector) = create_test_users(&env);
+    bridge.initialize(&admin, &collector, &100, &None);
+    bridge.set_guardian(&Some(guardian));
+    bridge.guardian_pause();
+    assert!(bridge.query_is_paused());
+    bridge.unpause(&None);
+    bridge.set_guardian(&None);
+    assert_eq!(bridge.try_guardian_pause(), Err(Ok(BridgeError::Unauthorized)));
+}
+
+#[test]
+#[should_panic]
+fn guardian_authorization_does_not_authorize_unpause() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    let env = Env::default();
+    let (id, _) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &id);
+    let (admin, guardian, collector) = create_test_users(&env);
+    bridge.initialize(&admin, &collector, &100, &None);
+    bridge.set_guardian(&Some(guardian.clone()));
+    bridge.guardian_pause();
+    env.mock_auths(&[MockAuth {
+        address: &guardian,
+        invoke: &MockAuthInvoke {
+            contract: &id, fn_name: "unpause",
+            args: (None::<u64>,).into_val(&env), sub_invokes: &[],
+        },
+    }]);
+    bridge.unpause(&None);
+}
+
 fn init_token(env: &Env, token_id: &Address, admin: &Address) {
     let token = TestTokenClient::new(env, token_id);
     token.initialize(admin, &7u32, &"Test".into_val(env), &"TST".into_val(env));
