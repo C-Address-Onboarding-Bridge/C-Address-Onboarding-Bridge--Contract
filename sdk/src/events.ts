@@ -201,6 +201,22 @@ export interface EventSubscriberConfig {
    * @default 100
    */
   limit?: number;
+  /**
+   * Allow plain HTTP RPC connections.
+   *
+   * Set to `true` for local development or Docker Compose environments that
+   * expose the Soroban RPC over plain HTTP. Never set in production.
+   *
+   * @example
+   * ```ts
+   * const sub = new EventSubscriber({
+   *   rpcUrl: 'http://localhost:8000/soroban/rpc',
+   *   allowHttp: true,
+   *   // ...
+   * });
+   * ```
+   */
+  allowHttp?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -252,12 +268,20 @@ export class EventSubscriber {
   /** Whether a fetch is currently in flight (guards against overlap). */
   private polling = false;
 
+  /**
+   * Bumped by `stopPolling()`. A scheduled tick captures the generation it
+   * was armed under; when it settles, it only re-arms the next tick if the
+   * generation still matches, so a tick that was in flight when
+   * `stopPolling()` ran can never arm a competing timer afterwards (#1144).
+   */
+  private pollGeneration = 0;
+
   /** Whether destroy() has been called. */
   private destroyed = false;
 
   constructor(config: EventSubscriberConfig) {
     this.contractId = config.contractId;
-    this.server = new rpc.Server(config.rpcUrl);
+    this.server = new rpc.Server(config.rpcUrl, { allowHttp: config.allowHttp });
     this.pollingIntervalMs = config.pollingIntervalMs ?? 5_000;
     this.limit = config.limit ?? 100;
     this.cursor = config.startLedger ?? 'now';
@@ -347,11 +371,21 @@ export class EventSubscriber {
    * 'error' listeners before the exception propagates to the caller.
    */
   async poll(): Promise<void> {
+    if (this.polling) {
+      // A fetch is already in flight (a scheduled tick, or another manual
+      // poll() call) - skip rather than racing it, which would read the
+      // same cursor twice and dispatch every event in the page to
+      // listeners twice (#1144). The in-flight fetch covers this request.
+      return;
+    }
+    this.polling = true;
     try {
       await this.fetchAndDispatch();
     } catch (err) {
       this.dispatchError(err instanceof Error ? err : new Error(String(err)));
       throw err;
+    } finally {
+      this.polling = false;
     }
   }
 
@@ -361,10 +395,20 @@ export class EventSubscriber {
 
   private startPolling(): void {
     if (this.intervalHandle !== null) return;
-    this.intervalHandle = setTimeout(() => this.runPollTick(), this.pollingIntervalMs);
+    this.armNextTick();
+  }
+
+  /** Arm the next tick under the current generation. */
+  private armNextTick(): void {
+    const generation = this.pollGeneration;
+    this.intervalHandle = setTimeout(() => this.runPollTick(generation), this.pollingIntervalMs);
   }
 
   private stopPolling(): void {
+    // Invalidate any tick currently in flight: its `finally` block checks
+    // this generation before re-arming, so it can no longer win a race
+    // against a fresh startPolling() call made right after this one (#1144).
+    this.pollGeneration++;
     if (this.intervalHandle !== null) {
       clearTimeout(this.intervalHandle);
       this.intervalHandle = null;
@@ -377,8 +421,28 @@ export class EventSubscriber {
    * after this one settles. Combined with the `polling` in-flight guard,
    * this ensures a slow RPC call can never overlap with the next poll, even
    * if `poll()` is also called manually while a scheduled tick is running.
+   *
+   * `generation` is captured when this tick was scheduled; it's checked
+   * both on entry and before re-arming so a tick that outlives a
+   * `stopPolling()` call (and possibly a subsequent `startPolling()`) can
+   * neither run a stale fetch nor arm a competing timer (#1144).
    */
-  private runPollTick(): void {
+  private runPollTick(generation: number): void {
+    if (generation !== this.pollGeneration) {
+      // stopPolling() ran since this tick was scheduled - stale, drop it.
+      return;
+    }
+
+    if (this.polling) {
+      // A fetch is already in flight (e.g. a manual poll() call raced this
+      // tick). Skip this tick rather than overlapping it - it would read
+      // the same cursor and double-dispatch every event in the page - and
+      // just re-arm for next time.
+      this.armNextTick();
+      return;
+    }
+
+    this.polling = true;
     this.fetchAndDispatch()
       .catch((err) => {
         // Emit to error listeners so consumers can detect persistently-down
@@ -386,9 +450,12 @@ export class EventSubscriber {
         this.dispatchError(err instanceof Error ? err : new Error(String(err)));
       })
       .finally(() => {
-        // Only re-arm if stopPolling()/destroy() wasn't called while we awaited.
-        if (!this.destroyed && this.intervalHandle !== null) {
-          this.intervalHandle = setTimeout(() => this.runPollTick(), this.pollingIntervalMs);
+        this.polling = false;
+        // Only re-arm if destroy()/stopPolling() wasn't called while we
+        // awaited (checked via the generation, not just intervalHandle -
+        // see the doc comment above).
+        if (!this.destroyed && generation === this.pollGeneration) {
+          this.armNextTick();
         }
       });
   }
@@ -436,6 +503,31 @@ export class EventSubscriber {
       // Advance cursor to the last received paging token
       if (raw.pagingToken) {
         this.cursor = raw.pagingToken as string;
+      }
+    }
+
+    // #1145 - advance the cursor from the response's own ledger/cursor
+    // metadata even when this page returned zero events. Without this, an
+    // empty page under the default `startLedger: 'now'` config leaves
+    // `this.cursor` on the `'now'` sentinel, so the *next* poll re-resolves
+    // a fresh (newer) tip via getLatestLedger() instead of continuing from
+    // where this page actually scanned to - silently skipping any event
+    // that closed in the gap between the two getLatestLedger() calls.
+    if (response.events.length === 0) {
+      // Some RPC versions return a continuation cursor even on an empty
+      // page; prefer it when present since it's exact. This field isn't
+      // part of the stable, documented `GetEventsResponse` type as of this
+      // writing (could not be verified against the installed SDK version
+      // in this environment), so it's read defensively rather than typed.
+      const cursorFromResponse = (response as unknown as { cursor?: unknown }).cursor;
+      if (typeof cursorFromResponse === 'string' && cursorFromResponse.length > 0) {
+        this.cursor = cursorFromResponse;
+      } else if (typeof response.latestLedger === 'number' && response.latestLedger > 0) {
+        // response.latestLedger is the ledger this empty page was scanned
+        // up to (confirmed by this SDK's own typed response); resuming
+        // from one past it means the next poll continues exactly where
+        // this one left off instead of jumping to a newer 'now'.
+        this.cursor = response.latestLedger + 1;
       }
     }
   }

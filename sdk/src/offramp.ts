@@ -9,7 +9,6 @@
  * @module offramp
  */
 
-import { createHmac } from 'crypto';
 import {
   OffRampConfig,
   OffRampProvider,
@@ -19,6 +18,7 @@ import {
   ProviderComparison,
 } from './types';
 import { assertAccountAddress, assertContractAddress } from './validate';
+import { cexDepositMemo, decodeCexDepositMemo, type FittedMemo } from './memo';
 
 /**
  * Sign a MoonPay widget URL server-side.
@@ -42,12 +42,30 @@ import { assertAccountAddress, assertContractAddress } from './validate';
  * const signed = signUrl(unsignedUrl, process.env.MOONPAY_SECRET_KEY!);
  * ```
  */
-export function signUrl(url: string, secretKey: string): string {
+export async function signUrl(url: string, secretKey: string): Promise<string> {
   const queryIndex = url.indexOf('?');
   const query = queryIndex === -1 ? '' : url.slice(queryIndex + 1);
-  const signature = createHmac('sha256', secretKey).update(query).digest('base64');
+
+  // Use WebCrypto SubtleCrypto — available in browsers and Node.js ≥18.
+  // Accessing via globalThis.crypto keeps the import browser-safe (no Node
+  // built-in 'crypto' module reference in this bundle entry point).
+  const subtle = (globalThis as any).crypto.subtle as {
+    importKey: (...args: any[]) => Promise<any>;
+    sign: (...args: any[]) => Promise<ArrayBuffer>;
+  };
+  const enc = new TextEncoder();
+  const key = await subtle.importKey(
+    'raw',
+    enc.encode(secretKey),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const rawSig = await subtle.sign('HMAC', key, enc.encode(query));
+  // Base64-encode the raw HMAC bytes
+  const base64 = btoa(String.fromCharCode(...new Uint8Array(rawSig)));
   const separator = queryIndex === -1 ? '?' : '&';
-  return `${url}${separator}signature=${encodeURIComponent(signature)}`;
+  return `${url}${separator}signature=${encodeURIComponent(base64)}`;
 }
 
 /**
@@ -170,6 +188,16 @@ export class OffRampIntegration {
    */
   getOffRampUrl(params: OffRampUrlParams): string {
     assertAccountAddress(params.gAddress, 'gAddress');
+    // Same validation compareProviders() applies to its amount argument.
+    if (
+      typeof params.amount !== 'string' ||
+      !/^\d+(\.\d+)?$/.test(params.amount) ||
+      parseFloat(params.amount) <= 0
+    ) {
+      throw new Error(
+        'amount must be a well-formed positive numeric string, got: ' + JSON.stringify(params.amount),
+      );
+    }
     switch (params.provider) {
       case 'moonpay':
         return this.getMoonpayOffRampUrl(params);
@@ -373,6 +401,10 @@ export class OffRampIntegration {
     const url = new URL(baseUrl);
     url.searchParams.set('apiKey', this.config.moonpayApiKey || '');
     url.searchParams.set('cryptoCurrencyCode', params.asset);
+    // MoonPay's sell widget takes the crypto amount to sell as
+    // baseCurrencyAmount (unlike its buy widget, where baseCurrencyAmount is
+    // the fiat amount) — see issue #1170.
+    url.searchParams.set('baseCurrencyAmount', params.amount);
     url.searchParams.set('baseCurrencyCode', params.fiatCurrency);
     url.searchParams.set('walletAddress', params.gAddress);
     url.searchParams.set('refundWalletAddress', params.gAddress);
@@ -423,6 +455,9 @@ export class OffRampIntegration {
     const url = new URL(baseUrl);
     url.searchParams.set('apiKey', this.config.transakApiKey || '');
     url.searchParams.set('defaultCryptoCurrency', params.asset);
+    // Transak's sell flow takes the crypto amount as defaultCryptoAmount,
+    // mirroring defaultFiatAmount on the buy side — see issue #1170.
+    url.searchParams.set('defaultCryptoAmount', params.amount);
     url.searchParams.set('walletAddress', params.gAddress);
     url.searchParams.set('fiatCurrency', params.fiatCurrency);
     url.searchParams.set('network', 'stellar');
@@ -472,6 +507,9 @@ export class OffRampIntegration {
     url.searchParams.set('userAddress', params.gAddress);
     url.searchParams.set('assetCode', `${params.asset}_stellar`);
     url.searchParams.set('fiatCurrency', params.fiatCurrency);
+    // Ramp's sell widget takes the crypto amount to sell as swapAmount —
+    // see issue #1170.
+    url.searchParams.set('swapAmount', params.amount);
     if (this.config.rampApiKey) {
       url.searchParams.set('hostApiKey', this.config.rampApiKey);
     }
@@ -503,6 +541,9 @@ export class OffRampIntegration {
     url.searchParams.set('blockchain', 'stellar');
     url.searchParams.set('cryptoCurrency', params.asset);
     url.searchParams.set('fiatType', params.fiatCurrency);
+    // Banxa's sell flow takes the crypto amount as coinAmount, mirroring
+    // fiatAmount on the buy side — see issue #1170.
+    url.searchParams.set('coinAmount', params.amount);
     url.searchParams.set('isSellMode', 'true');
     if (this.config.banxaApiKey) {
       url.searchParams.set('apiKey', this.config.banxaApiKey);
@@ -519,6 +560,11 @@ export class OffRampIntegration {
    * destination C-address.
    *
    * Memo format: `"bridge:<targetCAddress>"`
+   *
+   * @deprecated The result is 63 bytes, and a Stellar text memo holds at most
+   * 28, so no exchange can send it as a memo. Use
+   * {@link OffRampIntegration.generateCEXDepositHashMemo}, which carries the
+   * C-address in a 32-byte hash memo, and `fitMemo` for any other memo.
    *
    * @param targetCAddress - The C-address that should receive the bridged funds.
    *
@@ -560,5 +606,34 @@ export class OffRampIntegration {
       return null;
     }
     return memo.slice('bridge:'.length);
+  }
+
+  /**
+   * The memo a CEX withdrawal must carry to fund `targetCAddress`: a `hash`
+   * memo holding the C-address's 32-byte contract id (#1292). Unlike
+   * {@link OffRampIntegration.generateCEXDepositMemo}, it always fits.
+   *
+   * Pass `memo.value` (64 hex characters) to the exchange as a **hash** memo,
+   * or `toStellarMemo(memo)` to a `TransactionBuilder`.
+   *
+   * @throws {MemoError} If `targetCAddress` is not a valid C-address.
+   *
+   * @example
+   * ```ts
+   * const memo = offramp.generateCEXDepositHashMemo('CC...');
+   * // → { type: 'hash', value: '3f1c…' }
+   * ```
+   */
+  generateCEXDepositHashMemo(targetCAddress: string): FittedMemo {
+    return cexDepositMemo(targetCAddress);
+  }
+
+  /**
+   * The C-address an incoming payment's memo routes to, or `null` when it is
+   * not a {@link OffRampIntegration.generateCEXDepositHashMemo} memo.
+   * Accepts a {@link FittedMemo} or the stellar-sdk `Memo` of a transaction.
+   */
+  decodeCEXDepositHashMemo(memo: Parameters<typeof decodeCexDepositMemo>[0]): string | null {
+    return decodeCexDepositMemo(memo);
   }
 }

@@ -1,8 +1,25 @@
 # C-Address Onboarding Bridge
 
+## Blocklist reason codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Unspecified (legacy default) |
+| 1 | Compliance review |
+| 2 | Expired identity verification |
+| 3 | Suspected account compromise |
+| 4 | Operator policy restriction |
+| 5–4294967295 | Deployment-specific reason; document locally |
+
+Reasons are public numeric labels; never publish personal information in events.
+See [partner access and referral accounting](docs/implementation-notes/partner-access.md)
+for expiry, compatibility, and cumulative earnings semantics.
+
 [![Docs](https://img.shields.io/badge/docs-gh--pages-blue)](https://c-address-onboarding-bridge.github.io/C-Address-Onboarding-Bridge--Contract/)
 
 A Soroban smart contract + TypeScript SDK that lets anyone fund a Soroban smart account (C-address) directly — from a CEX withdrawal, a credit card, or an existing G-address — without the user needing to understand the underlying account model.
+
+See [Sponsored funding with fee-bump transactions](docs/fee-bump-funding.md) for the testnet walkthrough.
 
 ## Architecture
 
@@ -84,7 +101,9 @@ graph TD
 | Queries | `query_accrued_fees` | Read accrued fee balance for an asset |
 | Queries | `query_contract_balance` | Read the contract's raw token balance for an asset |
 | Queries | `query_is_initialized` | Check whether the contract is initialized |
-| Queries | `query_nonce` | Read the next sequential nonce for a caller |
+| Queries | `query_next_nonce` (`query_nonce` alias) | Read the exact next sequential nonce for a caller |
+| Admin configuration | `admin_batch` | Atomically apply fee, withdrawal-cap, minimum-amount, or allowlist changes with one nonce |
+| Role queries | `query_role_summary` | Read admin, fee collector, pending handoffs, relayer count, and threshold together |
 | Queries | `query_total_bridged` | Read total net bridged amount for an asset |
 | Queries | `query_total_fees_collected` | Read total fees collected for an asset |
 | Pause and recovery | `pause` | Pause mutating bridge operations |
@@ -368,7 +387,7 @@ Each test set fails if its target function's body is removed.
 
 1. Build WASM:
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 2. Create `deploy-config.json`:
@@ -379,7 +398,7 @@ cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
   "adminSecretKey": "S...",
   "feeCollectorPublicKey": "G...",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 ```
 
@@ -394,9 +413,8 @@ npx ts-node scripts/deploy.ts all
 import { OnboardingBridgeSDK, OffRampIntegration } from '@stellar/c-address-onboarding-bridge-sdk';
 
 const bridge = new OnboardingBridgeSDK({
+  network: 'testnet', // RPC URL and passphrase from the preset
   contractId: 'C...',
-  rpcUrl: 'https://soroban-testnet.stellar.org',
-  networkPassphrase: 'Test SDF Network ; September 2015',
 });
 
 const result = await bridge.fundCAddress(
@@ -440,19 +458,19 @@ Fees accumulate in the contract and are withdrawn by the fee collector.
   - Hosted: [Ankr](https://www.ankr.com/rpc/stellar/), [NOWNodes](https://nownodes.io/), or a dedicated provider
 - **Admin keypair**: A dedicated keypair for contract administration. Never reuse a hot wallet. Store the secret key in a secrets manager (AWS Secrets Manager, HashiCorp Vault, etc.).
 - **Fee collector keypair**: A separate keypair from admin, used only for fee withdrawals.
-- **Rust + wasm32 target**: `rustup target add wasm32-unknown-unknown`
+- **Rust + wasm32 target**: `rustup target add wasm32v1-none`
 
 ### Step-by-Step Deployment
 
 #### 1. Build the WASM
 
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 The compiled artifact will be at:
 ```
-target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 #### 2. Install WASM on the Network
@@ -463,7 +481,7 @@ Upload the compiled WASM bytecode to Stellar. This is separate from creating a c
 stellar contract install \
   --network mainnet \
   --source admin-keypair \
-  --wasm target/wasm32-unknown-unknown/release/onboarding_bridge.wasm
+  --wasm target/wasm32v1-none/release/onboarding_bridge.wasm
 ```
 
 This prints a `wasm_hash` — save it, you'll need it for instantiation and future upgrades.
@@ -504,7 +522,7 @@ Alternatively, use the deploy script which handles steps 2–3 in one command:
   "adminSecretKey": "<loaded from secrets manager, not hardcoded>",
   "feeCollectorPublicKey": "G...",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 
 npx ts-node scripts/deploy.ts all
@@ -512,7 +530,43 @@ npx ts-node scripts/deploy.ts all
 
 ### Post-Deployment Verification
 
-Confirm the contract is live and correctly initialized:
+Confirm the contract is live and correctly initialized with the automated
+configuration diff. This performs read-only simulations and exits non-zero on
+any difference, making it suitable for a release pipeline:
+
+```bash
+# Reads deploy-config.testnet.json (or deploy-config.json).
+npm run verify-deployment -- --network testnet
+
+# The same command works against a mainnet config.
+npm run verify-deployment -- --network mainnet
+```
+
+The verification config must add the deployed `contractId`; it may use
+`adminPublicKey`, or derive it from the existing `adminSecretKey`. Optional
+`assets`, `relayers`, and `limits` entries define the allowlisted assets,
+registered relayers, and configured limits to compare. A minimal example:
+
+```json
+{
+  "network": "testnet",
+  "contractId": "C...",
+  "adminPublicKey": "G...",
+  "feeCollectorPublicKey": "G...",
+  "feeBps": 50,
+  "assets": ["C..."],
+  "relayers": ["G..."],
+  "limits": {
+    "minimumAmount": "0",
+    "maxWithdrawPerTx": "0",
+    "maxWithdrawPerWindow": "0",
+    "relayerThreshold": 1,
+    "assetMinimumAmounts": { "C...": "0" }
+  }
+}
+```
+
+For an ad-hoc manual spot-check, the SDK can also query individual values:
 
 ```ts
 import { OnboardingBridgeSDK } from '@stellar/c-address-onboarding-bridge-sdk';
@@ -547,13 +601,23 @@ import { rpc, xdr, scValToNative } from '@stellar/stellar-sdk';
 const server = new rpc.Server(process.env.RPC_URL!);
 
 async function pollEvents(contractId: string, cursor = 'now') {
+  // Soroban RPC requires startLedger when no cursor is given — it does not
+  // default to "current ledger" when both are omitted. On the first poll
+  // (cursor still 'now'), resolve the current ledger via getLatestLedger().
+  const startLedger =
+    cursor === 'now' ? (await server.getLatestLedger()).sequence : undefined;
+
   const { events } = await server.getEvents({
-    startLedger: cursor === 'now' ? undefined : Number(cursor),
+    startLedger,
+    cursor: cursor === 'now' ? undefined : cursor,
     filters: [
       {
         type: 'contract',
         contractIds: [contractId],
-        topics: [['*']],
+        // No topic filter: a single-segment wildcard (`[['*']]`) only
+        // matches events with exactly one topic and silently drops every
+        // multi-topic bridge event (e.g. CAddressFunded has 4 topics).
+        // Filtering by contractIds alone is sufficient here.
       },
     ],
     limit: 100,
@@ -682,14 +746,34 @@ import { OnboardingBridgeSDK, OffRampIntegration } from '@stellar/c-address-onbo
 import { Keypair, Networks } from '@stellar/stellar-sdk';
 
 const sdk = new OnboardingBridgeSDK({
+  network: 'mainnet',
+  rpcUrl: 'https://mainnet.sorobanrpc.com', // optional: overrides the preset's RPC
   contractId: 'CA...', // deployed contract C-address
-  rpcUrl: 'https://mainnet.sorobanrpc.com',
-  networkPassphrase: Networks.PUBLIC,
   timeout: 30, // optional, seconds
 });
 ```
 
 For mainnet, choose a Soroban RPC provider; the Stellar Development Foundation does not operate a public mainnet endpoint.
+
+#### Network presets
+
+`network` accepts `'testnet'`, `'mainnet'` or `'futurenet'`; any other name throws a `NetworkConfigError` that lists
+the valid ones. The presets are exported as `NETWORKS`:
+
+| Preset | RPC | Horizon |
+| --- | --- | --- |
+| `testnet` | `https://soroban-testnet.stellar.org` | `https://horizon-testnet.stellar.org` |
+| `mainnet` | `https://mainnet.sorobanrpc.com` | `https://horizon.stellar.org` |
+| `futurenet` | `https://rpc-futurenet.stellar.org` | `https://horizon-futurenet.stellar.org` |
+
+```ts
+import { NETWORKS, getNetwork } from '@stellar/c-address-onboarding-bridge-sdk';
+
+NETWORKS.testnet.networkPassphrase;                         // 'Test SDF Network ; September 2015'
+getNetwork('mainnet', { rpcUrl: 'https://rpc.example.com' }); // preset with your own RPC
+```
+
+Passing `rpcUrl` and `networkPassphrase` without `network` still works, for local or private networks.
 
 ### Funding a C-Address
 
@@ -727,6 +811,23 @@ const result = await sdk.batchFundCAddresses(
 );
 ```
 
+More than `BATCH_TX_LIMIT` (100, the contract's `MAX_BATCH_SIZE`) targets are sent as one
+transaction per chunk. The progress callback gets each chunk with the partial
+results so far, and `summarizeBatchChunks` says which chunks to resend:
+
+```ts
+import { BATCH_TX_LIMIT, summarizeBatchChunks } from '@stellar/c-address-onboarding-bridge-sdk';
+
+const results = await sdk.batchFundCAddresses(options, sourceKeypair, (done, total, hash, chunk) => {
+  console.log(`chunk ${chunk!.index + 1}/${chunk!.count}: ${chunk!.result.status}, ${done}/${total} recipients`);
+});
+
+const { complete, failedRanges } = summarizeBatchChunks(results, options.targets.length, BATCH_TX_LIMIT);
+for (const [start, end] of failedRanges) {
+  // options.targets.slice(start, end) still need funding
+}
+```
+
 ### Error Handling
 
 All mutating methods return a `TransactionResult` and never throw — check `status` and `error`:
@@ -755,6 +856,53 @@ try {
   console.error('Query failed:', err);
 }
 ```
+
+### Sponsoring Fees (Fee Bumps)
+
+A sponsor can pay a new user's fees. The user signs the transaction; the sponsor
+wraps it in a fee-bump envelope and signs only that outer envelope. The `*AndWait`
+helpers (`commitFundAndWait`, `fundCAddressTimelockedAndWait`, `scheduleUpgradeAndWait`) take a `sponsor`:
+
+```ts
+const result = await sdk.fundCAddressTimelockedAndWait(options, userKeypair, {
+  sponsor: { keypair: sponsorKeypair, maxFee: 2_000_000 }, // stroops; omit maxFee for the network minimum
+});
+```
+
+The fee bump goes through the same RPC retry logic as any send: a retried send resubmits
+the identical envelope. To wrap a transaction yourself, use `buildFeeBump`:
+
+```ts
+import { buildFeeBump } from '@stellar/c-address-onboarding-bridge-sdk';
+
+const prepared = await server.prepareTransaction(tx);
+prepared.sign(userKeypair);                                     // inner: the user's signature
+const bumped = buildFeeBump(prepared, sponsorKeypair, 2_000_000); // outer: the sponsor's
+await server.sendTransaction(bumped);
+```
+
+`maxFee` caps the sponsor's total fee. It must be at least the inner transaction's fee rate times
+(operations + 1), or `buildFeeBump` throws a `FeeBumpError`.
+
+### Cancelling Calls
+
+Pass an `AbortSignal` to stop waiting when, for example, a UI component unmounts. The `*AndWait`
+helpers take `{ signal }`, and `sdk.withSignal(signal)` returns a view of the SDK whose every
+method can be cancelled:
+
+```ts
+const controller = new AbortController();
+
+sdk.commitFundAndWait(options, keypair, { signal: controller.signal });
+sdk.withSignal(controller.signal).getCAddressBalance('CC...', 'CD...');
+
+controller.abort(); // both reject with an AbortError (err.name === 'AbortError')
+```
+
+An abort stops confirmation polling and retry backoff at once and clears their timers. A request
+already sent to the RPC node is not recalled; its answer is ignored. Mutating methods, which
+normally return `{ status: 'failed' }`, reject with the `AbortError` instead, so a cancelled call
+is never mistaken for a failed one.
 
 ### Querying Contract State
 
@@ -850,20 +998,73 @@ const transakUrl = offramp.getOnRampUrl({
 
 ### CEX Deposit Routing
 
-For users depositing from a centralized exchange, generate a memo they include with their withdrawal:
+For users depositing from a centralized exchange, generate a memo they include with their withdrawal.
+A C-address is 56 characters and a Stellar text memo holds only 28 bytes, so the
+target travels as a 32-byte **hash** memo holding its contract id:
 
 ```ts
-// Encode target C-address into a Stellar memo
-const memo = offramp.generateCEXDepositMemo('CC...');
-// → "bridge:CC..."
+// Encode the target C-address into a hash memo
+const memo = offramp.generateCEXDepositHashMemo('CC...');
+// → { type: 'hash', value: '3f1c…' }  (64 hex characters; choose "hash" as the memo type at the exchange)
 
-// Decode on receipt
-const target = offramp.decodeCEXDepositMemo(memo);
-// → "CC..."
-if (!target) {
-  console.error('Invalid bridge memo');
-}
+// Decode on receipt, from the payment's memo
+const target = offramp.decodeCEXDepositHashMemo(tx.memo);
+// → "CC...", or null for any other memo
 ```
+
+> `generateCEXDepositMemo` (`"bridge:CC..."`) is deprecated: at 63 bytes it cannot be sent as a text memo.
+
+#### Memo limits
+
+`fitMemo` checks any memo against Stellar's limits and throws a `MemoError` instead of
+producing one an exchange would truncate or reject:
+
+| Type | Holds | Refused with |
+| --- | --- | --- |
+| `text` | up to 28 bytes of UTF-8 (multi-byte characters count as several) | `MEMO_TEXT_TOO_LONG` |
+| `id` | an integer from 0 to 2^64 − 1 | `MEMO_ID_INVALID` |
+| `hash` | exactly 32 bytes (64 hex characters) | `MEMO_HASH_INVALID` |
+| `return` | exactly 32 bytes, the hash of the transaction being refunded | `MEMO_HASH_INVALID` |
+
+```ts
+import { fitMemo, toStellarMemo, MemoError } from '@stellar/c-address-onboarding-bridge-sdk';
+
+fitMemo('INV-2041');          // { type: 'text', value: 'INV-2041' }
+fitMemo('3920144', 'id');     // { type: 'id', value: '3920144' }; digits alone stay text
+fitMemo(refundedTxHash, 'return');
+
+try {
+  fitMemo('a deposit reference that is far too long');
+} catch (e) {
+  if (e instanceof MemoError) console.error(e.code); // MEMO_TEXT_TOO_LONG
+}
+
+builder.addMemo(toStellarMemo(fitMemo(exchangeMemo, 'id')));
+```
+
+### Wallet Signers
+
+A `Signer` signs transactions for one account, whether through a browser wallet or a
+local keypair. Each wallet is a separate entry point, so an app only bundles the
+wallets it imports:
+
+```ts
+import { signTransactionWith } from '@stellar/c-address-onboarding-bridge-sdk/signers';
+import { freighterSigner } from '@stellar/c-address-onboarding-bridge-sdk/signers/freighter'; // npm i @stellar/freighter-api
+
+const signer = freighterSigner();
+const signed = await signTransactionWith(signer, tx, Networks.TESTNET, await signer.getPublicKey());
+```
+
+- `signers/freighter`: Freighter, through `@stellar/freighter-api` v2+ (an optional peer dependency).
+- `signers/xbull` and `signers/lobstr`: scaffolds for xBull (`window.xBullSDK`) and LOBSTR
+  (`@lobstrco/signer-extension-api`, public network only), marked experimental.
+- `signers/mock`: `MockSigner` for tests. It records requests, and can reject or return a chosen envelope.
+- `keypairSigner(keypair)` (main entry point) for servers and scripts.
+
+`signTransactionWith` refuses an envelope the wallet changed (`TAMPERED`), signed with another
+account (`WRONG_ACCOUNT`), or signed for another network (`WRONG_NETWORK`). A refusal in the
+wallet is `USER_REJECTED`. Every failure is a `SignerError` with one of these codes.
 
 ### Event Listening
 

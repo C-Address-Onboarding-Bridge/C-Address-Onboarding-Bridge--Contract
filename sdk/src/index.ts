@@ -83,6 +83,7 @@ export { InMemoryCache } from './cache';
 export type { ICacheProvider, InMemoryCacheOptions } from './cache';
 export { toScVals, buildSimulationTx } from './encoding';
 export type { TypedArg } from './encoding';
+export { BridgeErrorCode, parseContractError } from './errors';
 export {
   withRetry,
   withRpcRetry,
@@ -110,6 +111,16 @@ export {
 } from './observability';
 export type { ObservabilityHooks, OpenTelemetryHooksOptions } from './observability';
 
+// #1287: cancellation
+export { AbortError, isAbortError } from './abort';
+export type { WaitOptions } from './abort';
+// #1289: fee bumps
+export { buildFeeBump, minFeeBumpFee, FeeBumpError } from './feeBump';
+export type { FeeBumpSponsor } from './feeBump';
+// #1290: network presets
+export { NETWORKS, getNetwork, NetworkConfigError } from './networks';
+export type { NetworkBridgeConfig, NetworkName, NetworkOverrides, NetworkPreset } from './networks';
+
 // Issue #57: Event subscription
 export { EventSubscriber } from './events';
 export type {
@@ -131,5 +142,28 @@ export type {
 
 // Issue #58: Cost estimation
 export type { CostEstimate } from './types';
+
+// #1291: per-chunk outcome of batchFundCAddresses
+export { batchChunkCount, summarizeBatchChunks } from './batch';
+export type { BatchChunkSummary } from './batch';
+
+// #1292: typed memos that respect Stellar's limits
+export {
+  fitMemo,
+  toStellarMemo,
+  fromStellarMemo,
+  cexDepositMemo,
+  decodeCexDepositMemo,
+  MemoError,
+  MEMO_TEXT_MAX_BYTES,
+  MEMO_ID_MAX,
+  MEMO_HASH_BYTES,
+} from './memo';
+export type { FittedMemo, MemoErrorCode, MemoInput, MemoKind } from './memo';
+
+// #1286: signing core only; wallet adapters are separate entry points
+// ('./signers/freighter', './signers/xbull', './signers/lobstr', './signers/mock')
+export { keypairSigner, signTransactionWith, SignerError } from './signers';
+export type { Signer, SignerErrorCode, SignTransactionOptions } from './signers';
 
 export * from './types';

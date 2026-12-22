@@ -6,12 +6,21 @@ const crypto = require('crypto');
 // Canonical payload signed for a release. Both sign-release.js and
 // verify-release.js must build it identically, so it lives here and is
 // re-exported for verification.
-function buildReleasePayload({ version, commit, wasm_hash }) {
+//
+// Issue #1162: `timestamp` is included alongside `version`/`commit`/
+// `wasm_hash` so none of a registry entry's metadata can be relabelled
+// without invalidating the signature. This is safe to do even though the
+// timestamp is generated at signing time: verification never recomputes a
+// timestamp independently, it always re-derives the payload from the
+// specific entry's own stored `timestamp` field, so a verifier and the
+// original signer always agree on what was signed.
+function buildReleasePayload({ version, commit, wasm_hash, timestamp }) {
   return Buffer.from(
     JSON.stringify({
       version: String(version),
       commit: String(commit),
       wasm_hash: String(wasm_hash).toLowerCase(),
+      timestamp: String(timestamp),
     }),
     'utf8'
   );
@@ -64,8 +73,13 @@ async function main() {
     process.exit(1);
   }
 
-  // Sign the canonical payload covering version, commit and wasm_hash
-  const payload = buildReleasePayload({ version, commit, wasm_hash: wasmHashHex });
+  // Timestamp is generated once, up front, so the exact same value is both
+  // signed (as part of the canonical payload) and stored in the entry --
+  // see the comment on buildReleasePayload in this file.
+  const timestamp = new Date().toISOString();
+
+  // Sign the canonical payload covering version, commit, wasm_hash and timestamp
+  const payload = buildReleasePayload({ version, commit, wasm_hash: wasmHashHex, timestamp });
   const signature = keypair.sign(payload);
   const signatureHex = signature.toString('hex');
   const publicKey = keypair.publicKey();
@@ -94,10 +108,31 @@ async function main() {
     wasm_hash: wasmHashHex,
     signature: signatureHex,
     signer_public_key: publicKey,
-    timestamp: new Date().toISOString(),
+    timestamp,
   };
 
+  // Issue #1162: re-signing an existing version must never silently destroy
+  // the prior entry -- that erased the only audit trail of what used to be
+  // signed under that version string. The prior entry (itself still validly
+  // signed, just for a different wasm_hash/timestamp) is archived before
+  // being replaced.
   if (entryIndex >= 0) {
+    const historyPath = path.join(registryDir, 'releases-history.json');
+    let history = [];
+    if (fs.existsSync(historyPath)) {
+      try {
+        history = JSON.parse(fs.readFileSync(historyPath, 'utf8'));
+      } catch (e) {
+        console.warn(`Could not parse existing history at ${historyPath}. Starting a new one.`);
+      }
+    }
+    history.push({ ...registry[entryIndex], superseded_at: timestamp });
+    fs.writeFileSync(historyPath, JSON.stringify(history, null, 2) + '\n');
+    console.warn(
+      `WARNING: Replacing existing registry entry for version ${version} ` +
+        `(previous wasm_hash: ${registry[entryIndex].wasm_hash}). ` +
+        `The superseded entry was archived to ${historyPath}.`
+    );
     registry[entryIndex] = newEntry;
   } else {
     registry.push(newEntry);
