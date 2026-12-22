@@ -2596,7 +2596,7 @@ impl OnboardingBridge {
                 return Err(BridgeError::TransactionExpired);
             }
         }
-        if amount <= 0 || amount < read_minimum_amount(&env) {
+        if amount <= 0 || amount < read_asset_minimum_amount(&env, &asset) {
             return Err(BridgeError::InvalidAmount);
         }
 
@@ -2730,7 +2730,7 @@ impl OnboardingBridge {
         check_asset_whitelisted(&env, &asset)?;
 
         // Validate every amount before any tokens move.
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &asset);
         let mut total: i128 = 0;
         for amount in amounts.iter() {
             if amount <= 0 || amount < minimum_amount {
@@ -3593,6 +3593,44 @@ impl OnboardingBridge {
         Ok(read_minimum_amount(&env))
     }
 
+    /// Set or clear the minimum funding amount for one asset.
+    ///
+    /// When `amount` is `None`, the override is removed and all funding paths
+    /// fall back to the global minimum set by `set_minimum_amount`.
+    pub fn set_asset_minimum_amount(
+        env: Env,
+        asset: Address,
+        amount: Option<i128>,
+        nonce: Option<u64>,
+    ) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        check_not_deactivated(&env)?;
+        if let Some(value) = amount {
+            if value < 0 {
+                return Err(BridgeError::InvalidAmount);
+            }
+        }
+
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+        let old_amount = read_asset_minimum_amount(&env, &asset);
+        save_asset_minimum_amount(&env, &asset, amount);
+        let new_amount = read_asset_minimum_amount(&env, &asset);
+        extend_instance_ttl(&env);
+        env.events().publish(
+            ("AssetMinimumAmountChanged", asset),
+            (admin, old_amount, new_amount),
+        );
+        Ok(())
+    }
+
+    /// Return the effective minimum for `asset`, including the global fallback.
+    pub fn query_asset_minimum_amount(env: Env, asset: Address) -> Result<i128, BridgeError> {
+        check_initialized(&env)?;
+        Ok(read_asset_minimum_amount(&env, &asset))
+    }
+
     /// Withdraws accrued protocol fees to the fee collector.
     ///
     /// Transfers `amount` of `asset` from the contract to the fee collector and
@@ -3905,7 +3943,7 @@ impl OnboardingBridge {
         if amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &asset);
         if amount < minimum_amount {
             return Err(BridgeError::InvalidAmount);
         }
@@ -5703,7 +5741,7 @@ impl OnboardingBridge {
         let _guard = ReentrancyGuard::enter(&env)?;
         check_initialized(&env)?;
         check_not_paused(&env)?;
-        if amount <= 0 || amount < read_minimum_amount(&env) {
+        if amount <= 0 || amount < read_asset_minimum_amount(&env, &asset) {
             return Err(BridgeError::InvalidAmount);
         }
         check_access(&env, &target)?;
@@ -7088,7 +7126,7 @@ impl OnboardingBridge {
         if amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &asset);
         if amount < minimum_amount {
             return Err(BridgeError::InvalidAmount);
         }
@@ -7267,7 +7305,7 @@ impl OnboardingBridge {
         if source_amount <= 0 || min_target_amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        if source_amount < read_minimum_amount(&env) {
+        if source_amount < read_asset_minimum_amount(&env, &source_asset) {
             return Err(BridgeError::InvalidAmount);
         }
         // A swap into the same asset is a no-op that would still charge the
@@ -7540,7 +7578,7 @@ impl OnboardingBridge {
         if params.amount <= 0 {
             return Err(BridgeError::InvalidAmount);
         }
-        let minimum_amount = read_minimum_amount(&env);
+        let minimum_amount = read_asset_minimum_amount(&env, &params.asset);
         if params.amount < minimum_amount {
             return Err(BridgeError::InvalidAmount);
         }

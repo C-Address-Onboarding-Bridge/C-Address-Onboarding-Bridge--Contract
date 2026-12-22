@@ -512,7 +512,43 @@ npx ts-node scripts/deploy.ts all
 
 ### Post-Deployment Verification
 
-Confirm the contract is live and correctly initialized:
+Confirm the contract is live and correctly initialized with the automated
+configuration diff. This performs read-only simulations and exits non-zero on
+any difference, making it suitable for a release pipeline:
+
+```bash
+# Reads deploy-config.testnet.json (or deploy-config.json).
+npm run verify-deployment -- --network testnet
+
+# The same command works against a mainnet config.
+npm run verify-deployment -- --network mainnet
+```
+
+The verification config must add the deployed `contractId`; it may use
+`adminPublicKey`, or derive it from the existing `adminSecretKey`. Optional
+`assets`, `relayers`, and `limits` entries define the allowlisted assets,
+registered relayers, and configured limits to compare. A minimal example:
+
+```json
+{
+  "network": "testnet",
+  "contractId": "C...",
+  "adminPublicKey": "G...",
+  "feeCollectorPublicKey": "G...",
+  "feeBps": 50,
+  "assets": ["C..."],
+  "relayers": ["G..."],
+  "limits": {
+    "minimumAmount": "0",
+    "maxWithdrawPerTx": "0",
+    "maxWithdrawPerWindow": "0",
+    "relayerThreshold": 1,
+    "assetMinimumAmounts": { "C...": "0" }
+  }
+}
+```
+
+For an ad-hoc manual spot-check, the SDK can also query individual values:
 
 ```ts
 import { OnboardingBridgeSDK } from '@stellar/c-address-onboarding-bridge-sdk';
