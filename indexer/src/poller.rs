@@ -80,6 +80,71 @@ async fn fetch_latest_ledger(state: &AppState) -> Result<i64, Box<dyn std::error
     Ok(seq)
 }
 
+/// True when a `getEvents` error message indicates the requested
+/// `startLedger` has fallen *behind* the RPC's retention window (too old),
+/// as opposed to other `startLedger`-related validation errors (e.g. a
+/// lagging RPC node rejecting a `startLedger` that is briefly ahead of its
+/// own view of the latest ledger). See #1147: the previous bare
+/// `message.contains("startLedger")` check matched both cases and could
+/// trigger a destructive "recover to tip" on a transient lag error.
+///
+/// Soroban RPC does not return a distinct JSON-RPC error *code* for this
+/// condition (both cases surface as a generic `-32602` invalid-params
+/// error), so this is still a best-effort substring match on the message
+/// text - just a narrower one than before.
+fn is_retention_window_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("beforeoldestledger")
+        || lower.contains("before oldest")
+        || lower.contains("before the oldest")
+        || lower.contains("out of range")
+}
+
+/// Probe `getEvents` at the current ledger tip (always within retention) to
+/// read the RPC's `oldestLedger` retention-window boundary, if the node
+/// exposes one. Returns `Ok(None)` - rather than fabricating a value -
+/// when the field is absent or the probe itself fails, so callers can fall
+/// back honestly instead of assuming a specific retention length. See
+/// #1147.
+async fn fetch_oldest_retained_ledger(
+    state: &AppState,
+    latest: i64,
+) -> Result<Option<i64>, Box<dyn std::error::Error>> {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getEvents",
+        "params": {
+            "startLedger": latest,
+            "filters": [{
+                "type": "contract",
+                "contractIds": [state.contract_id],
+            }],
+            "pagination": { "limit": 1 },
+        }
+    });
+
+    let response = state
+        .rpc_client
+        .post(&state.rpc_url)
+        .json(&request)
+        .send()
+        .await?;
+    let body: serde_json::Value = response.json().await?;
+
+    if body.get("error").is_some() {
+        // The tip itself should always be within retention; if this
+        // best-effort probe still fails, report "unknown" instead of
+        // failing the whole recovery path over a diagnostic call.
+        return Ok(None);
+    }
+
+    Ok(body
+        .get("result")
+        .and_then(|r| r.get("oldestLedger"))
+        .and_then(|o| o.as_i64()))
+}
+
 /// Send one `getEvents` request and persist every event it returns.
 ///
 /// Pagination contract (`getEvents`):
@@ -191,23 +256,50 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
 
-            // #636 - recover to the latest ledger tip when the requested
-            // start ledger is outside the RPC's retention window.  Only the
-            // very first request (startLedger-based) can hit this; cursor
-            // requests past page 1 don't reference a ledger.
-            if cursor.is_none()
-                && (message.contains("startLedger")
-                    || message.contains("out of range")
-                    || message.contains("beforeOldestLedger"))
-            {
-                tracing::warn!(
-                    "Cursor ledger {} is outside RPC retention window ({}). \
-                     Recovering to latest ledger tip.",
-                    start_ledger,
-                    message
-                );
+            // #636/#1147 - recover when the requested start ledger is
+            // outside the RPC's retention window.  Only the very first
+            // request (startLedger-based) can hit this; cursor requests past
+            // page 1 don't reference a ledger.
+            //
+            // Rather than jumping straight to the current tip (which
+            // silently discards every event the RPC still retains between
+            // its oldest retained ledger and the tip), probe for the RPC's
+            // `oldestLedger` boundary and resume from there instead, so the
+            // next poll backfills as much of the gap as the RPC can still
+            // serve. If the node doesn't expose that field, fall back to
+            // the tip as before (some history is unavoidably lost in that
+            // case).
+            if cursor.is_none() && is_retention_window_error(&message) {
                 let latest = fetch_latest_ledger(state).await?;
-                state.db.set_last_ledger(latest).await?;
+                let oldest = fetch_oldest_retained_ledger(state, latest)
+                    .await
+                    .unwrap_or(None);
+
+                match oldest {
+                    Some(oldest_ledger) if oldest_ledger < latest => {
+                        tracing::warn!(
+                            "Cursor ledger {} is outside RPC retention window ({}). \
+                             Recovering to the RPC's oldest retained ledger {} \
+                             (tip is {}) to backfill as much of the gap as possible.",
+                            start_ledger,
+                            message,
+                            oldest_ledger,
+                            latest
+                        );
+                        state.db.set_ledger_progress(oldest_ledger - 1, None).await?;
+                    }
+                    _ => {
+                        tracing::warn!(
+                            "Cursor ledger {} is outside RPC retention window ({}). \
+                             RPC did not expose an oldestLedger boundary; \
+                             recovering to latest ledger tip {} (some history is lost).",
+                            start_ledger,
+                            message,
+                            latest
+                        );
+                        state.db.set_ledger_progress(latest, None).await?;
+                    }
+                }
                 return Ok(());
             }
 
@@ -268,17 +360,35 @@ async fn poll_once(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // #850 - persist the ledger cursor only after the whole page is
-        // stored.  Advancing past the page mid-loop would lose events on a
-        // crash.  `INSERT OR IGNORE` makes the worst case (full replay of the
-        // page after a crash) safe and idempotent.
+        // #850 - persist progress only after the whole page is stored.
+        // Advancing past the page mid-loop would lose events on a crash.
+        // `INSERT OR IGNORE` makes the worst case (full replay of the page
+        // after a crash) safe and idempotent.
+        //
+        // #1146 - `last_ledger` and `last_cursor` are now persisted together
+        // in a single transaction (`set_ledger_progress`), not as two
+        // separate awaits.  Previously a crash between the two calls could
+        // commit the advanced `last_ledger` without the matching
+        // `last_cursor`; the next poll would then recompute `start_ledger`
+        // from `last_ledger + 1` and skip whatever remained of that ledger
+        // beyond the lost cursor.
         if !events.is_empty() || max_ledger > start_ledger {
-            state.db.set_last_ledger(max_ledger).await?;
-        }
-
-        // #882 - persist the RPC cursor alongside the ledger so the next poll
-        // resumes from the exact position instead of re-scanning the ledger.
-        if let Some(ref c) = next_cursor {
+            state.db.set_ledger_progress(max_ledger, next_cursor.as_deref()).await?;
+        } else if events.is_empty() && latest_ledger_from_rpc > max_ledger {
+            // #1147 - a quiet contract returned zero events for this
+            // request. Advance the cursor to the RPC's current tip anyway,
+            // so it keeps pace with the chain instead of staying frozen at
+            // the same stale ledger poll after poll until it eventually
+            // falls out of the retention window entirely. There is no
+            // pagination cursor to preserve here (nothing was scanned past
+            // `max_ledger`), so clear it and resume via `startLedger` next
+            // time.
+            state.db.set_ledger_progress(latest_ledger_from_rpc, None).await?;
+            max_ledger = latest_ledger_from_rpc;
+        } else if let Some(ref c) = next_cursor {
+            // No ledger progress to report yet (and no usable `latestLedger`
+            // either), but the RPC did return a pagination cursor - persist
+            // it alone so this doesn't need to be re-derived from scratch.
             state.db.set_last_cursor(c).await?;
         }
 
