@@ -66,6 +66,24 @@ function errorResultFields(error: any): { errorCode?: number; errorName?: string
 }
 
 /**
+ * Idempotency key for a submit helper: the SHA-256 hash of the signed
+ * transaction envelope, i.e. the transaction hash the network will assign.
+ *
+ * Because the key is derived from the transaction itself, a retried call that
+ * re-signs the *same* transaction produces the same key and can be matched
+ * against an already-landed transaction instead of being resubmitted.
+ *
+ * Limits: the key is only stable while the transaction is byte-identical. A
+ * rebuilt transaction (new sequence number, fee, or timeout) yields a new key
+ * and is treated as a fresh submission. Keys are not persisted across
+ * processes; the network lookup is the source of truth.
+ */
+export function idempotencyKeyFor(tx: { hash(): Buffer | string }): string {
+  const h = tx.hash();
+  return typeof h === 'string' ? h : h.toString('hex');
+}
+
+/**
  * Maximum number of `(target, amount)` pairs that can be included in a single
  * `batch_fund_c_address` contract call.  Matches the `MAX_BATCH_SIZE` constant
  * enforced on-chain (100).
