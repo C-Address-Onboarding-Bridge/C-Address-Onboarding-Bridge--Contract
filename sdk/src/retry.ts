@@ -44,6 +44,12 @@ export interface RetryOptions {
   maxDelayMs?: number;
   /** Apply full jitter to each delay. Default: true. */
   jitter?: boolean;
+  /**
+   * Upper bound on the total time spent retrying, in ms, measured from the
+   * first attempt. Once the budget is spent no further retry is started and
+   * the last error is re-thrown. Default: unlimited.
+   */
+  maxElapsedMs?: number;
   /** Error classifier. Default: {@link isRetryableRpcError}. */
   isRetryable?: RetryableClassifier;
   /** Retry logger. Default: no-op. */
@@ -67,6 +73,26 @@ export interface RetryOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
+/** The call categories a retry policy can be configured for. */
+export type RetryCallCategory = 'read' | 'simulate' | 'submit';
+
+/** A fully resolved retry policy for one call category. */
+export interface RetryPolicy {
+  /** Max retries after the initial attempt. */
+  maxRetries: number;
+  /** Base delay in ms for the first backoff step. */
+  baseDelayMs: number;
+  /** Upper bound for any single backoff delay. */
+  maxDelayMs: number;
+  /** Apply full jitter to each delay. */
+  jitter: boolean;
+  /** Upper bound on total elapsed retry time in ms. Unlimited when omitted. */
+  maxElapsedMs?: number;
+}
+
+/** Per-category policy overrides accepted by {@link withRpcRetry}. */
+export type RetryPolicyOverrides = Partial<RetryPolicy>;
+
 /** Tunable knobs for {@link withRpcRetry}, surfaced on `BridgeConfig.retry`. */
 export interface RpcRetryOptions {
   /** Max retries for view calls (default 3). State calls are capped at 1. */
@@ -77,6 +103,13 @@ export interface RpcRetryOptions {
   maxDelayMs?: number;
   /** Apply full jitter to each delay. Default: true. */
   jitter?: boolean;
+  /** Upper bound on total elapsed retry time in ms. Default: unlimited. */
+  maxElapsedMs?: number;
+  /**
+   * Per-category policy overrides. Each category falls back to the top-level
+   * options above, then to its built-in default policy.
+   */
+  policies?: Partial<Record<RetryCallCategory, RetryPolicyOverrides>>;
   /** Retry logger. Default: no-op. */
   onRetry?: RetryLogger;
   /**
@@ -251,11 +284,13 @@ export async function withRetry<T>(
   const baseDelayMs = options.baseDelayMs ?? DEFAULT_BASE_DELAY_MS;
   const maxDelayMs = options.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
   const jitter = options.jitter ?? true;
+  const maxElapsedMs = options.maxElapsedMs;
   const isRetryable = options.isRetryable ?? isRetryableRpcError;
   const onRetry = options.onRetry ?? noopLogger;
   const sleep = options.sleep ?? defaultSleep;
   const signal = options.signal;
 
+  const startedAt = Date.now();
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     if (signal?.aborted) throw abortReason(signal);
@@ -270,6 +305,11 @@ export async function withRetry<T>(
         throw error;
       }
       const delayMs = computeBackoffDelay(attempt, baseDelayMs, maxDelayMs, jitter);
+      // Stop once the elapsed-time budget is spent, or when the next backoff
+      // would push the loop past it.
+      if (maxElapsedMs !== undefined && Date.now() - startedAt + delayMs > maxElapsedMs) {
+        throw error;
+      }
       onRetry({ attempt: attempt + 1, maxRetries, delayMs, error });
       await abortableSleep(delayMs, sleep, signal);
     }
@@ -330,26 +370,72 @@ const VIEW_RPC_METHODS = new Set([
 /** RPC methods that mutate on-chain state — retried with the conservative policy. */
 const STATE_CHANGING_RPC_METHODS = new Set(['sendTransaction']);
 
-function resolveViewOptions(o: RpcRetryOptions): RetryOptions {
-  return {
-    maxRetries: o.maxRetries ?? VIEW_RETRY_POLICY.maxRetries,
-    baseDelayMs: o.baseDelayMs ?? VIEW_RETRY_POLICY.baseDelayMs,
-    maxDelayMs: o.maxDelayMs ?? VIEW_RETRY_POLICY.maxDelayMs,
-    jitter: o.jitter ?? VIEW_RETRY_POLICY.jitter,
-    onRetry: o.onRetry,
-    signal: o.signal,
-  };
+/** Built-in default policy for each call category. */
+const DEFAULT_POLICIES: Record<RetryCallCategory, RetryPolicy> = {
+  read: VIEW_RETRY_POLICY,
+  simulate: VIEW_RETRY_POLICY,
+  submit: STATE_CHANGING_RETRY_POLICY,
+};
+
+function assertNonNegative(name: string, value: number | undefined): void {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`retry policy: ${name} must be a finite number >= 0, got ${value}`);
+  }
 }
 
-function resolveStateOptions(o: RpcRetryOptions): RetryOptions {
-  const viewMax = o.maxRetries ?? VIEW_RETRY_POLICY.maxRetries;
-  return {
+function assertInteger(name: string, value: number | undefined): void {
+  if (value === undefined) return;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new RangeError(`retry policy: ${name} must be an integer >= 0, got ${value}`);
+  }
+}
+
+/** Validate a resolved policy, throwing on nonsensical values. */
+function validatePolicy(category: RetryCallCategory, policy: RetryPolicy): void {
+  assertInteger(`${category}.maxRetries`, policy.maxRetries);
+  assertNonNegative(`${category}.baseDelayMs`, policy.baseDelayMs);
+  assertNonNegative(`${category}.maxDelayMs`, policy.maxDelayMs);
+  assertNonNegative(`${category}.maxElapsedMs`, policy.maxElapsedMs);
+  if (policy.baseDelayMs > policy.maxDelayMs) {
+    throw new RangeError(
+      `retry policy: ${category}.baseDelayMs (${policy.baseDelayMs}) must not exceed maxDelayMs (${policy.maxDelayMs})`,
+    );
+  }
+}
+
+/**
+ * Resolve the effective policy for one call category: per-category overrides
+ * win over the top-level options, which win over the built-in defaults.
+ */
+function resolvePolicy(
+  category: RetryCallCategory,
+  o: RpcRetryOptions,
+  capMaxRetries?: number,
+): RetryPolicy {
+  const defaults = DEFAULT_POLICIES[category];
+  const override = o.policies?.[category] ?? {};
+  const maxRetries = override.maxRetries ?? o.maxRetries ?? defaults.maxRetries;
+  const policy: RetryPolicy = {
     // State-changing retries never exceed the conservative cap, even if the
     // caller raises maxRetries for view calls.
-    maxRetries: Math.min(viewMax, STATE_CHANGING_RETRY_POLICY.maxRetries),
-    baseDelayMs: o.baseDelayMs ?? STATE_CHANGING_RETRY_POLICY.baseDelayMs,
-    maxDelayMs: o.maxDelayMs ?? STATE_CHANGING_RETRY_POLICY.maxDelayMs,
-    jitter: o.jitter ?? STATE_CHANGING_RETRY_POLICY.jitter,
+    maxRetries: capMaxRetries === undefined ? maxRetries : Math.min(maxRetries, capMaxRetries),
+    baseDelayMs: override.baseDelayMs ?? o.baseDelayMs ?? defaults.baseDelayMs,
+    maxDelayMs: override.maxDelayMs ?? o.maxDelayMs ?? defaults.maxDelayMs,
+    jitter: override.jitter ?? o.jitter ?? defaults.jitter,
+    maxElapsedMs: override.maxElapsedMs ?? o.maxElapsedMs ?? defaults.maxElapsedMs,
+  };
+  validatePolicy(category, policy);
+  return policy;
+}
+
+function toRetryOptions(policy: RetryPolicy, o: RpcRetryOptions): RetryOptions {
+  return {
+    maxRetries: policy.maxRetries,
+    baseDelayMs: policy.baseDelayMs,
+    maxDelayMs: policy.maxDelayMs,
+    jitter: policy.jitter,
+    maxElapsedMs: policy.maxElapsedMs,
     onRetry: o.onRetry,
     signal: o.signal,
   };
