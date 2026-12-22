@@ -712,7 +712,7 @@ describe("OnboardingBridgeSDK", () => {
       );
 
       expect(onProgress).toHaveBeenCalledTimes(1);
-      expect(onProgress).toHaveBeenCalledWith(2, 2, "mock_tx_hash");
+      expect(onProgress).toHaveBeenCalledWith(2, 2, "mock_tx_hash", expect.objectContaining({ index: 0, count: 1 }));
     });
 
     it("does not call onProgress when callback is omitted", async () => {
@@ -802,9 +802,9 @@ describe("OnboardingBridgeSDK", () => {
 
       // onProgress must be called for all 3 chunks regardless of failures
       expect(onProgress).toHaveBeenCalledTimes(3);
-      expect(onProgress).toHaveBeenNthCalledWith(1, 100, 250, "h1");
-      expect(onProgress).toHaveBeenNthCalledWith(2, 200, 250, "fail_hash");
-      expect(onProgress).toHaveBeenNthCalledWith(3, 250, 250, "h3");
+      expect(onProgress).toHaveBeenNthCalledWith(1, 100, 250, "h1", expect.objectContaining({ index: 0, failed: [] }));
+      expect(onProgress).toHaveBeenNthCalledWith(2, 200, 250, "fail_hash", expect.objectContaining({ index: 1, failed: [1] }));
+      expect(onProgress).toHaveBeenNthCalledWith(3, 250, 250, "h3", expect.objectContaining({ index: 2, succeeded: [0, 2] }));
     });
   });
 

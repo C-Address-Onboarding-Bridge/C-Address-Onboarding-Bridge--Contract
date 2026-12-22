@@ -18,6 +18,7 @@ import {
   ProviderComparison,
 } from './types';
 import { assertAccountAddress, assertContractAddress } from './validate';
+import { cexDepositMemo, decodeCexDepositMemo, type FittedMemo } from './memo';
 
 /**
  * Sign a MoonPay widget URL server-side.
@@ -560,6 +561,11 @@ export class OffRampIntegration {
    *
    * Memo format: `"bridge:<targetCAddress>"`
    *
+   * @deprecated The result is 63 bytes, and a Stellar text memo holds at most
+   * 28, so no exchange can send it as a memo. Use
+   * {@link OffRampIntegration.generateCEXDepositHashMemo}, which carries the
+   * C-address in a 32-byte hash memo, and `fitMemo` for any other memo.
+   *
    * @param targetCAddress - The C-address that should receive the bridged funds.
    *
    * @returns A memo string in the format `"bridge:<targetCAddress>"`.
@@ -600,5 +606,34 @@ export class OffRampIntegration {
       return null;
     }
     return memo.slice('bridge:'.length);
+  }
+
+  /**
+   * The memo a CEX withdrawal must carry to fund `targetCAddress`: a `hash`
+   * memo holding the C-address's 32-byte contract id (#1292). Unlike
+   * {@link OffRampIntegration.generateCEXDepositMemo}, it always fits.
+   *
+   * Pass `memo.value` (64 hex characters) to the exchange as a **hash** memo,
+   * or `toStellarMemo(memo)` to a `TransactionBuilder`.
+   *
+   * @throws {MemoError} If `targetCAddress` is not a valid C-address.
+   *
+   * @example
+   * ```ts
+   * const memo = offramp.generateCEXDepositHashMemo('CC...');
+   * // → { type: 'hash', value: '3f1c…' }
+   * ```
+   */
+  generateCEXDepositHashMemo(targetCAddress: string): FittedMemo {
+    return cexDepositMemo(targetCAddress);
+  }
+
+  /**
+   * The C-address an incoming payment's memo routes to, or `null` when it is
+   * not a {@link OffRampIntegration.generateCEXDepositHashMemo} memo.
+   * Accepts a {@link FittedMemo} or the stellar-sdk `Memo` of a transaction.
+   */
+  decodeCEXDepositHashMemo(memo: Parameters<typeof decodeCexDepositMemo>[0]): string | null {
+    return decodeCexDepositMemo(memo);
   }
 }

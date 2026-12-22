@@ -4,6 +4,40 @@
   "description": "SDK for the C-Address Onboarding Bridge protocol on Stellar/Soroban",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./signers": {
+      "types": "./dist/signers/index.d.ts",
+      "default": "./dist/signers/index.js"
+    },
+    "./signers/freighter": {
+      "types": "./dist/signers/freighter.d.ts",
+      "default": "./dist/signers/freighter.js"
+    },
+    "./signers/xbull": {
+      "types": "./dist/signers/xbull.d.ts",
+      "default": "./dist/signers/xbull.js"
+    },
+    "./signers/lobstr": {
+      "types": "./dist/signers/lobstr.d.ts",
+      "default": "./dist/signers/lobstr.js"
+    },
+    "./signers/mock": {
+      "types": "./dist/signers/mock.d.ts",
+      "default": "./dist/signers/mock.js"
+    },
+    "./dist/*": "./dist/*",
+    "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "signers": ["dist/signers/index.d.ts"],
+      "signers/*": ["dist/signers/*.d.ts"]
+    }
+  },
   "files": ["dist"],
   "scripts": {
     "build": "tsc",
@@ -19,10 +53,18 @@
     "buffer": "^6.0.3"
   },
   "peerDependencies": {
-    "@opentelemetry/api": "^1.0.0"
+    "@opentelemetry/api": "^1.0.0",
+    "@stellar/freighter-api": ">=2.0.0",
+    "@lobstrco/signer-extension-api": ">=1.0.0"
   },
   "peerDependenciesMeta": {
     "@opentelemetry/api": {
+      "optional": true
+    },
+    "@stellar/freighter-api": {
+      "optional": true
+    },
+    "@lobstrco/signer-extension-api": {
       "optional": true
     }
   },

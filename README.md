@@ -792,6 +792,23 @@ const result = await sdk.batchFundCAddresses(
 );
 ```
 
+More than `BATCH_TX_LIMIT` (100, the contract's `MAX_BATCH_SIZE`) targets are sent as one
+transaction per chunk. The progress callback gets each chunk with the partial
+results so far, and `summarizeBatchChunks` says which chunks to resend:
+
+```ts
+import { BATCH_TX_LIMIT, summarizeBatchChunks } from '@stellar/c-address-onboarding-bridge-sdk';
+
+const results = await sdk.batchFundCAddresses(options, sourceKeypair, (done, total, hash, chunk) => {
+  console.log(`chunk ${chunk!.index + 1}/${chunk!.count}: ${chunk!.result.status}, ${done}/${total} recipients`);
+});
+
+const { complete, failedRanges } = summarizeBatchChunks(results, options.targets.length, BATCH_TX_LIMIT);
+for (const [start, end] of failedRanges) {
+  // options.targets.slice(start, end) still need funding
+}
+```
+
 ### Error Handling
 
 All mutating methods return a `TransactionResult` and never throw — check `status` and `error`:
@@ -915,20 +932,73 @@ const transakUrl = offramp.getOnRampUrl({
 
 ### CEX Deposit Routing
 
-For users depositing from a centralized exchange, generate a memo they include with their withdrawal:
+For users depositing from a centralized exchange, generate a memo they include with their withdrawal.
+A C-address is 56 characters and a Stellar text memo holds only 28 bytes, so the
+target travels as a 32-byte **hash** memo holding its contract id:
 
 ```ts
-// Encode target C-address into a Stellar memo
-const memo = offramp.generateCEXDepositMemo('CC...');
-// → "bridge:CC..."
+// Encode the target C-address into a hash memo
+const memo = offramp.generateCEXDepositHashMemo('CC...');
+// → { type: 'hash', value: '3f1c…' }  (64 hex characters; choose "hash" as the memo type at the exchange)
 
-// Decode on receipt
-const target = offramp.decodeCEXDepositMemo(memo);
-// → "CC..."
-if (!target) {
-  console.error('Invalid bridge memo');
-}
+// Decode on receipt, from the payment's memo
+const target = offramp.decodeCEXDepositHashMemo(tx.memo);
+// → "CC...", or null for any other memo
 ```
+
+> `generateCEXDepositMemo` (`"bridge:CC..."`) is deprecated: at 63 bytes it cannot be sent as a text memo.
+
+#### Memo limits
+
+`fitMemo` checks any memo against Stellar's limits and throws a `MemoError` instead of
+producing one an exchange would truncate or reject:
+
+| Type | Holds | Refused with |
+| --- | --- | --- |
+| `text` | up to 28 bytes of UTF-8 (multi-byte characters count as several) | `MEMO_TEXT_TOO_LONG` |
+| `id` | an integer from 0 to 2^64 − 1 | `MEMO_ID_INVALID` |
+| `hash` | exactly 32 bytes (64 hex characters) | `MEMO_HASH_INVALID` |
+| `return` | exactly 32 bytes, the hash of the transaction being refunded | `MEMO_HASH_INVALID` |
+
+```ts
+import { fitMemo, toStellarMemo, MemoError } from '@stellar/c-address-onboarding-bridge-sdk';
+
+fitMemo('INV-2041');          // { type: 'text', value: 'INV-2041' }
+fitMemo('3920144', 'id');     // { type: 'id', value: '3920144' }; digits alone stay text
+fitMemo(refundedTxHash, 'return');
+
+try {
+  fitMemo('a deposit reference that is far too long');
+} catch (e) {
+  if (e instanceof MemoError) console.error(e.code); // MEMO_TEXT_TOO_LONG
+}
+
+builder.addMemo(toStellarMemo(fitMemo(exchangeMemo, 'id')));
+```
+
+### Wallet Signers
+
+A `Signer` signs transactions for one account, whether through a browser wallet or a
+local keypair. Each wallet is a separate entry point, so an app only bundles the
+wallets it imports:
+
+```ts
+import { signTransactionWith } from '@stellar/c-address-onboarding-bridge-sdk/signers';
+import { freighterSigner } from '@stellar/c-address-onboarding-bridge-sdk/signers/freighter'; // npm i @stellar/freighter-api
+
+const signer = freighterSigner();
+const signed = await signTransactionWith(signer, tx, Networks.TESTNET, await signer.getPublicKey());
+```
+
+- `signers/freighter`: Freighter, through `@stellar/freighter-api` v2+ (an optional peer dependency).
+- `signers/xbull` and `signers/lobstr`: scaffolds for xBull (`window.xBullSDK`) and LOBSTR
+  (`@lobstrco/signer-extension-api`, public network only), marked experimental.
+- `signers/mock`: `MockSigner` for tests. It records requests, and can reject or return a chosen envelope.
+- `keypairSigner(keypair)` (main entry point) for servers and scripts.
+
+`signTransactionWith` refuses an envelope the wallet changed (`TAMPERED`), signed with another
+account (`WRONG_ACCOUNT`), or signed for another network (`WRONG_NETWORK`). A refusal in the
+wallet is `USER_REJECTED`. Every failure is a `SignerError` with one of these codes.
 
 ### Event Listening
 

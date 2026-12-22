@@ -252,6 +252,9 @@ export function signMetaFund(
   };
 }
 
+// #1291: per-chunk progress for batchFundCAddresses.
+import { batchChunkProgress } from './batch';
+
 /**
  * TypeScript SDK for the C-Address Onboarding Bridge Soroban contract.
  *
@@ -1291,6 +1294,7 @@ export class OnboardingBridgeSDK {
               completed,
               total,
               result.hash || undefined,
+              batchChunkProgress(results, offset, chunkTargets, chunkAmounts, total, BATCH_TX_LIMIT),
             );
           }
 
