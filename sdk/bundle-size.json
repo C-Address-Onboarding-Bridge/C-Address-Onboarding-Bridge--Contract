@@ -1,0 +1,20 @@
+{
+  "$comment": "Bundle-size budget for the SDK (#1285), checked by scripts/check-bundle-size.mjs in the sdk-bundle-size workflow. Sizes are bytes of the minified bundle after gzip -9. Raise a budget only on purpose, in its own commit. Each entry's code is bundled from sdk/.size-check/, so it imports ../dist/esm.",
+  "esbuild": "0.24.2",
+  "platform": "browser",
+  "external": ["crypto"],
+  "entries": [
+    {
+      "name": "main entry",
+      "description": "import * from the package, as a browser bundler resolves it (the ESM build)",
+      "code": "export * from '../dist/esm/index.js';",
+      "maxGzipBytes": 290000
+    },
+    {
+      "name": "named import (tree-shaking)",
+      "description": "import { isRetryableRpcError }: must not pull in the rest of the SDK or @stellar/stellar-sdk",
+      "code": "export { isRetryableRpcError } from '../dist/esm/index.js';",
+      "maxGzipBytes": 2048
+    }
+  ]
+}

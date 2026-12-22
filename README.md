@@ -413,9 +413,8 @@ npx ts-node scripts/deploy.ts all
 import { OnboardingBridgeSDK, OffRampIntegration } from '@stellar/c-address-onboarding-bridge-sdk';
 
 const bridge = new OnboardingBridgeSDK({
+  network: 'testnet', // RPC URL and passphrase from the preset
   contractId: 'C...',
-  rpcUrl: 'https://soroban-testnet.stellar.org',
-  networkPassphrase: 'Test SDF Network ; September 2015',
 });
 
 const result = await bridge.fundCAddress(
@@ -747,14 +746,34 @@ import { OnboardingBridgeSDK, OffRampIntegration } from '@stellar/c-address-onbo
 import { Keypair, Networks } from '@stellar/stellar-sdk';
 
 const sdk = new OnboardingBridgeSDK({
+  network: 'mainnet',
+  rpcUrl: 'https://mainnet.sorobanrpc.com', // optional: overrides the preset's RPC
   contractId: 'CA...', // deployed contract C-address
-  rpcUrl: 'https://mainnet.sorobanrpc.com',
-  networkPassphrase: Networks.PUBLIC,
   timeout: 30, // optional, seconds
 });
 ```
 
 For mainnet, choose a Soroban RPC provider; the Stellar Development Foundation does not operate a public mainnet endpoint.
+
+#### Network presets
+
+`network` accepts `'testnet'`, `'mainnet'` or `'futurenet'`; any other name throws a `NetworkConfigError` that lists
+the valid ones. The presets are exported as `NETWORKS`:
+
+| Preset | RPC | Horizon |
+| --- | --- | --- |
+| `testnet` | `https://soroban-testnet.stellar.org` | `https://horizon-testnet.stellar.org` |
+| `mainnet` | `https://mainnet.sorobanrpc.com` | `https://horizon.stellar.org` |
+| `futurenet` | `https://rpc-futurenet.stellar.org` | `https://horizon-futurenet.stellar.org` |
+
+```ts
+import { NETWORKS, getNetwork } from '@stellar/c-address-onboarding-bridge-sdk';
+
+NETWORKS.testnet.networkPassphrase;                         // 'Test SDF Network ; September 2015'
+getNetwork('mainnet', { rpcUrl: 'https://rpc.example.com' }); // preset with your own RPC
+```
+
+Passing `rpcUrl` and `networkPassphrase` without `network` still works, for local or private networks.
 
 ### Funding a C-Address
 
@@ -837,6 +856,53 @@ try {
   console.error('Query failed:', err);
 }
 ```
+
+### Sponsoring Fees (Fee Bumps)
+
+A sponsor can pay a new user's fees. The user signs the transaction; the sponsor
+wraps it in a fee-bump envelope and signs only that outer envelope. The `*AndWait`
+helpers (`commitFundAndWait`, `fundCAddressTimelockedAndWait`, `scheduleUpgradeAndWait`) take a `sponsor`:
+
+```ts
+const result = await sdk.fundCAddressTimelockedAndWait(options, userKeypair, {
+  sponsor: { keypair: sponsorKeypair, maxFee: 2_000_000 }, // stroops; omit maxFee for the network minimum
+});
+```
+
+The fee bump goes through the same RPC retry logic as any send: a retried send resubmits
+the identical envelope. To wrap a transaction yourself, use `buildFeeBump`:
+
+```ts
+import { buildFeeBump } from '@stellar/c-address-onboarding-bridge-sdk';
+
+const prepared = await server.prepareTransaction(tx);
+prepared.sign(userKeypair);                                     // inner: the user's signature
+const bumped = buildFeeBump(prepared, sponsorKeypair, 2_000_000); // outer: the sponsor's
+await server.sendTransaction(bumped);
+```
+
+`maxFee` caps the sponsor's total fee. It must be at least the inner transaction's fee rate times
+(operations + 1), or `buildFeeBump` throws a `FeeBumpError`.
+
+### Cancelling Calls
+
+Pass an `AbortSignal` to stop waiting when, for example, a UI component unmounts. The `*AndWait`
+helpers take `{ signal }`, and `sdk.withSignal(signal)` returns a view of the SDK whose every
+method can be cancelled:
+
+```ts
+const controller = new AbortController();
+
+sdk.commitFundAndWait(options, keypair, { signal: controller.signal });
+sdk.withSignal(controller.signal).getCAddressBalance('CC...', 'CD...');
+
+controller.abort(); // both reject with an AbortError (err.name === 'AbortError')
+```
+
+An abort stops confirmation polling and retry backoff at once and clears their timers. A request
+already sent to the RPC node is not recalled; its answer is ignored. Mutating methods, which
+normally return `{ status: 'failed' }`, reject with the `AbortError` instead, so a cancelled call
+is never mistaken for a failed one.
 
 ### Querying Contract State
 

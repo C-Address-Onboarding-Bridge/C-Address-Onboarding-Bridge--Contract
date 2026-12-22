@@ -111,6 +111,16 @@ export {
 } from './observability';
 export type { ObservabilityHooks, OpenTelemetryHooksOptions } from './observability';
 
+// #1287: cancellation
+export { AbortError, isAbortError } from './abort';
+export type { WaitOptions } from './abort';
+// #1289: fee bumps
+export { buildFeeBump, minFeeBumpFee, FeeBumpError } from './feeBump';
+export type { FeeBumpSponsor } from './feeBump';
+// #1290: network presets
+export { NETWORKS, getNetwork, NetworkConfigError } from './networks';
+export type { NetworkBridgeConfig, NetworkName, NetworkOverrides, NetworkPreset } from './networks';
+
 // Issue #57: Event subscription
 export { EventSubscriber } from './events';
 export type {

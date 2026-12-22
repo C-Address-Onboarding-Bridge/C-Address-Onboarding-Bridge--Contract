@@ -40,14 +40,17 @@
   },
   "files": ["dist"],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && tsc -p tsconfig.esm.json",
     "prepublishOnly": "npm run build",
     "test": "jest",
     "lint": "eslint src/",
-    "docs": "typedoc --out docs src/index.ts --name \"C-Address Onboarding Bridge SDK\" --includeVersion"
+    "docs": "typedoc --out docs src/index.ts --name \"C-Address Onboarding Bridge SDK\" --includeVersion",
+    "size": "node scripts/check-bundle-size.mjs"
   },
   "keywords": ["stellar", "soroban", "c-address", "onboarding", "bridge"],
   "license": "MIT",
+  "module": "dist/esm/index.js",
+  "sideEffects": false,
   "dependencies": {
     "@stellar/stellar-sdk": "^13.0.0",
     "buffer": "^6.0.3"
