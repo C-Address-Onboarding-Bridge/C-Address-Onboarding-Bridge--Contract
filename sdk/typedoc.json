@@ -1,0 +1,68 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "entryPoints": [
+    "src/index.ts"
+  ],
+  "out": "docs",
+  "name": "C-Address Onboarding Bridge SDK",
+  "includeVersion": true,
+  "skipErrorChecking": true,
+  "excludePrivate": true,
+  "excludeInternal": true,
+  "blockTags": [
+    "@deprecated",
+    "@example",
+    "@param",
+    "@returns",
+    "@throws",
+    "@see",
+    "@since",
+    "@remarks",
+    "@typeParam",
+    "@defaultValue",
+    "@default",
+    "@category",
+    "@module",
+    "@fileoverview"
+  ],
+  "validation": {
+    "notExported": true,
+    "invalidLink": true,
+    "notDocumented": true
+  },
+  "requiredToBeDocumented": [
+    "Class",
+    "Interface",
+    "TypeAlias",
+    "Function",
+    "Variable",
+    "Enum",
+    "Namespace"
+  ],
+  "treatWarningsAsErrors": true,
+  "intentionallyNotExported": [
+    "OtelTracer"
+  ],
+  "highlightLanguages": [
+    "bash",
+    "console",
+    "css",
+    "html",
+    "javascript",
+    "json",
+    "jsonc",
+    "json5",
+    "tsx",
+    "typescript",
+    "ts",
+    "js",
+    "sh",
+    "text",
+    "mermaid",
+    "rust",
+    "yaml",
+    "toml",
+    "sql",
+    "diff"
+  ]
+}

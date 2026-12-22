@@ -34,3 +34,6 @@ bench_results.txt
 # Proptest regressions
 proptest-regressions/
 **/proptest-regressions/
+
+# Generated SDK API docs (npm run docs in sdk/)
+sdk/docs/

@@ -2,6 +2,13 @@
 
 This document provides a comprehensive API reference for all exported classes, interfaces, error types, and retry configurations of the C-Address Onboarding Bridge TypeScript SDK.
 
+> **The generated reference is the source of truth for signatures.** It is built from the
+> TSDoc comments in `src/` with `npm run docs` (output in `sdk/docs/`), on every PR that
+> touches the SDK, and is uploaded as the `sdk-api-docs` workflow artifact. The build fails when
+> an exported symbol has no TSDoc comment or a `{@link}` is broken (see `sdk/typedoc.json`).
+> Use this page for concepts and worked examples; if it disagrees with the generated
+> reference, the generated reference wins.
+
 ---
 
 ## Table of Contents

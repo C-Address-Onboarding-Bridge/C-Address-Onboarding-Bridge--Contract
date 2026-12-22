@@ -486,7 +486,7 @@ export interface OpenTelemetryHooksOptions {
  * - an `ERROR` status and recorded exception when the RPC call failed.
  *
  * Failed transactions (`status: 'failed'` results) reach `onTransactionError`
- * through {@link withTransactionHooks}, so their spans end with `ERROR`.
+ * through `withTransactionHooks`, so their spans end with `ERROR`.
  * Params are serialised with {@link bigintReplacer}.
  *
  * @param tracer  - An OpenTelemetry `Tracer` instance obtained from

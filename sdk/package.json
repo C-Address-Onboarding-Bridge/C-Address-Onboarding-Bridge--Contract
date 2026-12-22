@@ -4,9 +4,27 @@
   "description": "SDK for the C-Address Onboarding Bridge protocol on Stellar/Soroban",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
+  "module": "dist/esm/index.js",
+  "exports": {
+    ".": {
+      "module": "./dist/esm/index.js",
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    },
+    "./dist/*.js": "./dist/*.js",
+    "./dist/*": "./dist/*.js",
+    "./package.json": "./package.json"
+  },
   "files": ["dist"],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && tsc -p tsconfig.esm.json && node scripts/write-esm-entry.mjs",
+    "smoke:exports": "node scripts/smoke-exports.mjs",
     "prepublishOnly": "npm run build",
     "test": "jest",
     "lint": "eslint src/",
