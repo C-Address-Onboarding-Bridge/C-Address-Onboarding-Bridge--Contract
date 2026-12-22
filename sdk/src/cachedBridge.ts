@@ -150,6 +150,13 @@ class ContractClient {
   private provider: rpc.Server;
   private networkPassphrase: string;
   private cachePrefix: string;
+  /**
+   * In-flight reads keyed by physical cache key. Concurrent identical reads
+   * share one promise so parallel callers hit the RPC only once. Entries are
+   * removed as soon as the read settles, so errors are never cached and a
+   * caller that abandons its await cannot cancel the shared request.
+   */
+  private inFlight = new Map<string, Promise<unknown>>();
 
   constructor(config: BridgeConfig, cache: ICacheProvider, ttls: Record<CacheKey, number>) {
     assertContractAddress(config.contractId, 'contractId');
@@ -170,92 +177,125 @@ class ContractClient {
     return `${this.cachePrefix}${key}`;
   }
 
+  /**
+   * Deduplicate concurrent identical reads: while a read for `storageKey` is
+   * in flight, later callers await the same promise instead of issuing another
+   * RPC call. The entry is dropped once the read settles (success or failure),
+   * so failures are never cached and a cancelled caller cannot abort the
+   * request other callers are awaiting.
+   */
+  private dedupe<T>(storageKey: string, read: () => Promise<T>): Promise<T> {
+    const existing = this.inFlight.get(storageKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+
+    const pending = (async () => {
+      try {
+        return await read();
+      } finally {
+        this.inFlight.delete(storageKey);
+      }
+    })();
+
+    this.inFlight.set(storageKey, pending);
+    return pending;
+  }
+
   async getFee(): Promise<number> {
     const cacheKey: CacheKey = 'getFee';
     const storageKey = this.scopeKey(cacheKey);
-    const cached = await this.cache.get<number>(storageKey);
-    if (cached !== undefined) {
-      return cached;
-    }
+    return this.dedupe(storageKey, async () => {
+      const cached = await this.cache.get<number>(storageKey);
+      if (cached !== undefined) {
+        return cached;
+      }
 
-    const result = await this.provider.simulateTransaction(
-      this.buildSimulationTx('query_fee_bps', []),
-    );
-    if ('error' in result && result.error) {
-      throw new Error(`Failed to get fee: ${result.error}`);
-    }
+      const result = await this.provider.simulateTransaction(
+        this.buildSimulationTx('query_fee_bps', []),
+      );
+      if ('error' in result && result.error) {
+        throw new Error(`Failed to get fee: ${result.error}`);
+      }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    if (!scVal) throw new Error('query_fee_bps returned no value');
-    const fee = Number(scValToNative(scVal));
-    await this.cache.set(storageKey, fee, this.ttls[cacheKey]);
-    return fee;
+      const scVal = (result as any).results?.[0]?.retval;
+      if (!scVal) throw new Error('query_fee_bps returned no value');
+      const fee = Number(scValToNative(scVal));
+      await this.cache.set(storageKey, fee, this.ttls[cacheKey]);
+      return fee;
+    });
   }
 
   async getFeeCollector(): Promise<string> {
     const cacheKey: CacheKey = 'getFeeCollector';
     const storageKey = this.scopeKey(cacheKey);
-    const cached = await this.cache.get<string>(storageKey);
-    if (cached !== undefined) {
-      return cached;
-    }
+    return this.dedupe(storageKey, async () => {
+      const cached = await this.cache.get<string>(storageKey);
+      if (cached !== undefined) {
+        return cached;
+      }
 
-    const result = await this.provider.simulateTransaction(
-      this.buildSimulationTx('query_fee_collector', []),
-    );
-    if ('error' in result && result.error) {
-      throw new Error(`Failed to get fee collector: ${result.error}`);
-    }
+      const result = await this.provider.simulateTransaction(
+        this.buildSimulationTx('query_fee_collector', []),
+      );
+      if ('error' in result && result.error) {
+        throw new Error(`Failed to get fee collector: ${result.error}`);
+      }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    if (!scVal) throw new Error('query_fee_collector returned no value');
-    const feeCollector = scValToNative(scVal).toString();
-    await this.cache.set(storageKey, feeCollector, this.ttls[cacheKey]);
-    return feeCollector;
+      const scVal = (result as any).results?.[0]?.retval;
+      if (!scVal) throw new Error('query_fee_collector returned no value');
+      const feeCollector = scValToNative(scVal).toString();
+      await this.cache.set(storageKey, feeCollector, this.ttls[cacheKey]);
+      return feeCollector;
+    });
   }
 
   async getAdmin(): Promise<string> {
     const cacheKey: CacheKey = 'getAdmin';
     const storageKey = this.scopeKey(cacheKey);
-    const cached = await this.cache.get<string>(storageKey);
-    if (cached !== undefined) {
-      return cached;
-    }
+    return this.dedupe(storageKey, async () => {
+      const cached = await this.cache.get<string>(storageKey);
+      if (cached !== undefined) {
+        return cached;
+      }
 
-    const result = await this.provider.simulateTransaction(
-      this.buildSimulationTx('query_admin', []),
-    );
-    if ('error' in result && result.error) {
-      throw new Error(`Failed to get admin: ${result.error}`);
-    }
+      const result = await this.provider.simulateTransaction(
+        this.buildSimulationTx('query_admin', []),
+      );
+      if ('error' in result && result.error) {
+        throw new Error(`Failed to get admin: ${result.error}`);
+      }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    if (!scVal) throw new Error('query_admin returned no value');
-    const admin = scValToNative(scVal).toString();
-    await this.cache.set(storageKey, admin, this.ttls[cacheKey]);
-    return admin;
+      const scVal = (result as any).results?.[0]?.retval;
+      if (!scVal) throw new Error('query_admin returned no value');
+      const admin = scValToNative(scVal).toString();
+      await this.cache.set(storageKey, admin, this.ttls[cacheKey]);
+      return admin;
+    });
   }
 
   async isInitialized(): Promise<boolean> {
     const cacheKey: CacheKey = 'isInitialized';
     const storageKey = this.scopeKey(cacheKey);
-    const cached = await this.cache.get<boolean>(storageKey);
-    if (cached !== undefined) {
-      return cached;
-    }
+    return this.dedupe(storageKey, async () => {
+      const cached = await this.cache.get<boolean>(storageKey);
+      if (cached !== undefined) {
+        return cached;
+      }
 
-    const result = await this.provider.simulateTransaction(
-      this.buildSimulationTx('query_is_initialized', []),
-    );
-    if ('error' in result && result.error) {
-      throw new Error(`Failed to check initialization: ${result.error}`);
-    }
+      const result = await this.provider.simulateTransaction(
+        this.buildSimulationTx('query_is_initialized', []),
+      );
+      if ('error' in result && result.error) {
+        throw new Error(`Failed to check initialization: ${result.error}`);
+      }
 
-    const scVal = (result as any).results?.[0]?.retval;
-    if (!scVal) throw new Error('query_is_initialized returned no value');
-    const initialized = Boolean(scValToNative(scVal));
-    await this.cache.set(storageKey, initialized, this.ttls[cacheKey]);
-    return initialized;
+      const scVal = (result as any).results?.[0]?.retval;
+      if (!scVal) throw new Error('query_is_initialized returned no value');
+      const initialized = Boolean(scValToNative(scVal));
+      await this.cache.set(storageKey, initialized, this.ttls[cacheKey]);
+      return initialized;
+    });
   }
 
   private async submitMutation(
