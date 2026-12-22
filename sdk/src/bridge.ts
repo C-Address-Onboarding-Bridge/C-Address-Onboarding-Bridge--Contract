@@ -142,6 +142,23 @@ export function computeCommitmentHash(options: CommitmentHashOptions): string {
   ]))).toString('hex');
 }
 
+/** Reproduce the contract's stable Receipt event id for a funding call. */
+export function computeReceiptId(options: {
+  ledgerSequence: number;
+  source: string;
+  target: string;
+  amount: string | number | bigint;
+  nonce?: string | number | bigint;
+}): string {
+  const amount = BigInt(options.amount);
+  const nonce = BigInt(options.nonce ?? 0);
+  if (amount < -(1n << 127n) || amount > (1n << 127n) - 1n) throw new Error('amount must fit i128');
+  const amountBytes = Buffer.alloc(16); amountBytes.writeBigInt64BE(amount >> 64n, 0); amountBytes.writeBigUInt64BE(amount & MAX_U64, 8);
+  const seq = Buffer.alloc(4); seq.writeUInt32BE(options.ledgerSequence >>> 0);
+  const nonceBytes = Buffer.alloc(8); nonceBytes.writeBigUInt64BE(nonce);
+  return sha256(Buffer.concat([Buffer.from('onboarding_bridge_receipt_v1'), seq, Buffer.from(options.source), Buffer.from(options.target), amountBytes, nonceBytes])).toString('hex');
+}
+
 const MAX_I128 = (1n << 127n) - 1n;
 const MAX_U64 = (1n << 64n) - 1n;
 
@@ -2010,6 +2027,21 @@ export class OnboardingBridgeSDK {
 
     const scVal = this.requireRetval(result, 'query_accrued_fees');
     return scValToNative(scVal).toString();
+  }
+
+  /** Return the read-only TVL buckets tracked for an asset. */
+  async queryTvl(asset: string): Promise<{ timelocked: string; commitments: string; crosschainReserve: string; accruedFees: string; total: string }> {
+    assertContractAddress(asset, 'asset');
+    const result = await withRpcHook(this.hooks, 'simulateTransaction', { contractMethod: 'query_tvl' }, () =>
+      this.provider.simulateTransaction(this.buildSimulationTx('query_tvl', [new Address(asset)])),
+    );
+    if ('error' in result && result.error) throw new Error(`Failed to query TVL: ${result.error}`);
+    const native = scValToNative(this.requireRetval(result, 'query_tvl')) as any;
+    return {
+      timelocked: String(native.timelocked), commitments: String(native.commitments),
+      crosschainReserve: String(native.crosschain_reserve ?? native.crosschainReserve),
+      accruedFees: String(native.accrued_fees ?? native.accruedFees), total: String(native.total),
+    };
   }
 
   /**

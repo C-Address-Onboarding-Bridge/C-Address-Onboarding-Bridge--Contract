@@ -259,6 +259,10 @@ pub enum DataKey {
     LoyaltyMinQualifyingAmount,
     TimelockId,
     Timelock(u64),
+    TimelockCreatedLedger(u64),
+    /// Number of ledgers after creation in which the depositor may cancel
+    /// without waiting for the release time.
+    TimelockCancelWindow,
     UserDeposit(Address, Address),
     MaxInstanceTtl,
     MaxPersistentTtl,
@@ -382,6 +386,8 @@ const MAX_TIMELOCK_DELAY_SECONDS: u64 = 10 * 365 * 86_400;
 /// Grace period after `release_time` during which only `target` may claim a
 /// timelock. Once it elapses, `source` may reclaim the unclaimed entry.
 const RECLAIM_GRACE_SECONDS: u64 = 365 * 86_400;
+/// Upper bound for the depositor's no-penalty cancellation window (~7 days).
+const MAX_TIMELOCK_CANCEL_WINDOW_LEDGERS: u32 = 120_960;
 /// Length of the rolling window used by `max_withdraw_per_window` (24 h).
 const WITHDRAW_WINDOW_SECONDS: u64 = 86_400;
 
@@ -464,6 +470,17 @@ pub struct AssetCounters {
     /// contract's token balance but is not owned by the fee collector or
     /// available for `reclaim_tokens`.
     pub locked_timelock: i128,
+}
+
+/// Read-only TVL decomposition for an asset.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TvlBreakdown {
+    pub timelocked: i128,
+    pub commitments: i128,
+    pub crosschain_reserve: i128,
+    pub accrued_fees: i128,
+    pub total: i128,
 }
 
 #[contracttype]
@@ -2334,6 +2351,24 @@ pub(crate) fn append_address_to_bytes(env: &Env, preimage: &mut Bytes, address: 
     preimage.append(&Bytes::from_slice(env, &buffer[..length]));
 }
 
+/// Stable receipt identifier for a funding call. The preimage is deliberately
+/// fixed-width for numeric fields so clients can reproduce it byte-for-byte.
+fn funding_receipt_id(
+    env: &Env,
+    source: &Address,
+    target: &Address,
+    amount: i128,
+    nonce: Option<u64>,
+) -> BytesN<32> {
+    let mut preimage = Bytes::from_slice(env, b"onboarding_bridge_receipt_v1");
+    preimage.append(&Bytes::from_slice(env, &env.ledger().sequence().to_be_bytes()));
+    append_address_to_bytes(env, &mut preimage, source);
+    append_address_to_bytes(env, &mut preimage, target);
+    preimage.append(&Bytes::from_slice(env, &amount.to_be_bytes()));
+    preimage.append(&Bytes::from_slice(env, &nonce.unwrap_or(0).to_be_bytes()));
+    env.crypto().sha256(&preimage).into()
+}
+
 // ---------------------------------------------------------------------------
 // Overflow-safe arithmetic (issue #26)
 // ---------------------------------------------------------------------------
@@ -2627,6 +2662,8 @@ impl OnboardingBridge {
 
         env.events()
             .publish(("CAddressFunded", asset, source, target), (amount, fee));
+        let receipt_id = funding_receipt_id(&env, &source, &target, amount, nonce);
+        env.events().publish(("Receipt",), receipt_id);
 
         Ok(())
     }
@@ -6366,6 +6403,21 @@ impl OnboardingBridge {
         read_timelock_entry(&env, id).ok_or(BridgeError::TimelockNotFound)
     }
 
+    /// Configure the depositor's cancellation grace window in ledgers.
+    pub fn set_timelock_cancel_window(env: Env, ledgers: u32, nonce: Option<u64>) -> Result<(), BridgeError> {
+        check_initialized(&env)?;
+        if ledgers > MAX_TIMELOCK_CANCEL_WINDOW_LEDGERS { return Err(BridgeError::InvalidTtl); }
+        let admin = read_admin(&env);
+        admin.require_auth();
+        consume_nonce(&env, &admin, nonce)?;
+        env.storage().instance().set(&DataKey::TimelockCancelWindow, &ledgers);
+        extend_instance_ttl(&env);
+        Ok(())
+    }
+
+    /// Returns the configured cancellation grace window in ledgers.
+    pub fn query_timelock_cancel_window(env: Env) -> u32 { read_timelock_cancel_window(&env) }
+
     // -----------------------------------------------------------------------
     // TTL management
     // -----------------------------------------------------------------------
@@ -6932,6 +6984,21 @@ impl OnboardingBridge {
     pub fn query_accrued_fees(env: Env, asset: Address) -> Result<i128, BridgeError> {
         check_initialized(&env)?;
         Ok(read_accrued_fees(&env, &asset))
+    }
+
+    /// Returns the token value held by the bridge and its accounting buckets.
+    /// Commitments are included as zero because commit_fund does not transfer
+    /// tokens until reveal_fund; `total` therefore reconciles with the token
+    /// balance reserved for timelocks, fees, and the cross-chain reserve.
+    pub fn query_tvl(env: Env, asset: Address) -> Result<TvlBreakdown, BridgeError> {
+        check_initialized(&env)?;
+        let c = read_asset_counters(&env, &asset);
+        let reserve = read_crosschain_reserve(&env, &asset);
+        let total = safe_math::safe_add(
+            safe_math::safe_add(c.locked_timelock, c.accrued_fees)?,
+            reserve,
+        )?;
+        Ok(TvlBreakdown { timelocked: c.locked_timelock, commitments: 0, crosschain_reserve: reserve, accrued_fees: c.accrued_fees, total })
     }
 
     // -----------------------------------------------------------------------
