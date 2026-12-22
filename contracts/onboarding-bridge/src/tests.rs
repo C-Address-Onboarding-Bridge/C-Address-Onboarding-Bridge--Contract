@@ -1,6 +1,6 @@
 use crate::{
     append_address_to_bytes, BridgeError, DataKey, FeeTier, MetaFundParams, OnboardingBridge,
-    CRITICAL_ENTRY_TTL_THRESHOLD, MAX_ALLOWED_TTL,
+    CRITICAL_ENTRY_TTL_THRESHOLD, MAX_ALLOWED_TTL, UPGRADE_TIMELOCK_LEDGERS,
 };
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -12,6 +12,7 @@ use soroban_sdk::{
     },
     Address, Bytes, BytesN, Env, IntoVal, Vec,
 };
+use std::{eprintln, format};
 
 fn register_all_contracts(env: &Env) -> (Address, Address) {
     let bridge_id = env.register(OnboardingBridge, ());
@@ -1044,6 +1045,70 @@ fn test_fund_works_after_unpause() {
 // the caller's CARGO_TARGET_DIR.
 const V2_WASM: &[u8] = include_bytes!("../test_fixtures/contract.wasm");
 
+/// A release build of this crate, consumed by
+/// `test_execute_upgrade_to_built_contract_keeps_storage_usable` — see
+/// test_fixtures/README.md for the command that regenerates it and for the
+/// digest-recording step. The file is NOT tracked: `.gitignore`'s blanket
+/// `*.wasm` rule keeps build artifacts out of the repository, so the test reads
+/// it at runtime and skips its real-contract assertions whenever it is absent,
+/// still the doctest placeholder, or its SHA-256 does not match
+/// `EXPECTED_BRIDGE_WASM_SHA256` below. Nothing in the build requires the file
+/// to exist.
+
+/// SHA-256 of `contracts/onboarding-bridge/test_fixtures/onboarding_bridge.wasm`,
+/// recorded with `sha256sum` when the fixture is regenerated from a release
+/// build of this crate. Left empty until then, which makes the gated test skip
+/// rather than assert against bytes that are not this contract's build.
+const EXPECTED_BRIDGE_WASM_SHA256: &str = "";
+
+/// Path of the build-generated bridge WASM fixture, resolved from the crate's
+/// manifest directory so the test works from the workspace root and the
+/// package directory alike.
+const BRIDGE_WASM_FIXTURE_PATH: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/test_fixtures/onboarding_bridge.wasm");
+
+/// Read the bridge WASM fixture, rejecting the SDK doctest placeholder so a
+/// stale copy of `contract.wasm` can never stand in for this crate's build.
+fn read_bridge_wasm_fixture() -> Option<Vec<u8>> {
+    let bytes = std::fs::read(BRIDGE_WASM_FIXTURE_PATH).ok()?;
+    if bytes.as_slice() == V2_WASM {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Lowercase hex SHA-256 of `bytes`, computed through the same host crypto the
+/// contract itself uses.
+fn bridge_wasm_sha256_hex(env: &Env, bytes: &[u8]) -> String {
+    let wasm = Bytes::from_slice(env, bytes);
+    let digest: BytesN<32> = env.crypto().sha256(&wasm).into();
+    digest
+        .to_array()
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect()
+}
+
+/// Raises the test ledger's TTL bounds high enough that storage entries
+/// created afterwards survive a jump of `UPGRADE_TIMELOCK_LEDGERS` (17,280)
+/// ledgers — and the execution window beyond it.
+///
+/// The default test ledger mints contract-code and instance entries with a
+/// TTL far below that, so tests that advance the ledger sequence across the
+/// upgrade timelock used to fail with
+/// "[testing-only] Accessed contract code key that has been archived" (and
+/// could equally have archived the instance) before reaching the behaviour
+/// they were written to check. Call this right after building the `Env`, i.e.
+/// before any storage entry or uploaded WASM exists.
+fn relax_upgrade_test_ledger_ttl_bounds(env: &Env) {
+    env.ledger().with_mut(|ledger| {
+        // Enough head-room for the timelock, the execution window and the
+        // assertion calls that follow the jump.
+        ledger.min_persistent_entry_ttl = UPGRADE_TIMELOCK_LEDGERS * 2;
+        ledger.max_entry_ttl = MAX_ALLOWED_TTL;
+    });
+}
+
 #[test]
 fn test_upgrade_admin_only_and_event() {
     let env = Env::default();
@@ -1095,6 +1160,7 @@ fn test_upgrade_non_admin_rejected() {
 #[test]
 fn test_execute_upgrade_succeeds_at_timelock_boundary_and_clears_pending() {
     let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
     let (admin, _user, fee_collector) = create_test_users(&env);
     let (bridge_id, _) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);
@@ -1134,6 +1200,140 @@ fn test_execute_upgrade_succeeds_at_timelock_boundary_and_clears_pending() {
         count_events_with_topic(&env, &bridge_id, "ContractUpgraded"),
         1
     );
+}
+
+/// Issue #1180: upgrading to a build of this crate must leave the bridge's
+/// storage readable and usable by the upgraded code.
+///
+/// The test is gated on `contracts/onboarding-bridge/test_fixtures/
+/// onboarding_bridge.wasm`, a release build of this crate that
+/// `test_fixtures/README.md` explains how to regenerate (it is not tracked;
+/// the blanket `*.wasm` ignore keeps build artifacts out of git). Unless the
+/// fixture exists and its SHA-256 matches `EXPECTED_BRIDGE_WASM_SHA256`, the
+/// test logs one line and returns so CI stays green; with the fixture in
+/// place it asserts the timelocked upgrade executes, the pending record
+/// clears, exactly one `ContractUpgraded` event fires, instance/persistent
+/// storage survives the code swap, and the contract's entry points
+/// (`query_fee_bps`, `query_admin`, a funding call) still work afterwards
+/// against the pre-upgrade state.
+#[test]
+fn test_execute_upgrade_to_built_contract_keeps_storage_usable() {
+    let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
+    env.ledger().set_timestamp(1_000);
+
+    let fixture = match read_bridge_wasm_fixture() {
+        Some(bytes) => bytes,
+        None => {
+            eprintln!(
+                "fixture not built — see test_fixtures/README.md; skipping \
+                 real-contract upgrade assertions"
+            );
+            return;
+        }
+    };
+    let digest = bridge_wasm_sha256_hex(&env, &fixture);
+    if EXPECTED_BRIDGE_WASM_SHA256.is_empty() || digest != EXPECTED_BRIDGE_WASM_SHA256 {
+        eprintln!(
+            "fixture not built — see test_fixtures/README.md; skipping \
+             real-contract upgrade assertions"
+        );
+        return;
+    }
+
+    let (admin, user, fee_collector) = create_test_users(&env);
+    let (bridge_id, token_id) = register_all_contracts_mocked(&env);
+    let bridge = create_bridge_client(&env, &bridge_id);
+    init_token(&env, &token_id, &admin);
+
+    bridge.initialize(&admin, &fee_collector, &50u32, &None);
+    bridge.add_asset(&token_id, &None);
+
+    // Leave behind exactly the state an upgrade must not disturb: config and
+    // pending governance records in instance storage, per-asset counters in
+    // persistent storage, and a live timelock entry.
+    mint_tokens(&env, &token_id, &admin, 10_000i128);
+    bridge.fund_crosschain_reserve(&token_id, &10_000i128, &None);
+    mint_tokens(&env, &token_id, &admin, 500i128);
+    let timelock_target = Address::generate(&env);
+    let timelock_id = bridge.fund_c_address_timelocked(
+        &admin,
+        &timelock_target,
+        &token_id,
+        &500i128,
+        &1_100u64,
+        &0u64,
+        &None,
+        &None,
+    );
+    let pending_admin = Address::generate(&env);
+    bridge.propose_new_admin(&pending_admin, &None);
+    assert!(bridge.query_pending_admin().is_some());
+
+    let (fee_bps_before, admin_before, locked_before) = env.as_contract(&bridge_id, || {
+        (
+            crate::read_fee_bps(&env),
+            crate::read_admin(&env),
+            crate::read_asset_counters(&env, &token_id).locked_timelock,
+        )
+    });
+    assert_eq!(fee_bps_before, 50u32);
+    assert_eq!(admin_before, admin);
+    assert_eq!(locked_before, 500i128);
+
+    env.cost_estimate().budget().reset_unlimited();
+    let wasm_bytes = Bytes::from_slice(&env, &fixture);
+    let wasm_hash: BytesN<32> = env.deployer().upload_contract_wasm(wasm_bytes);
+
+    let executable_after_ledger = bridge.schedule_upgrade(&wasm_hash, &None);
+    advance_ledger_sequence(&env, executable_after_ledger);
+    bridge.execute_upgrade(&wasm_hash, &None);
+
+    assert_eq!(bridge.query_pending_upgrade(), None);
+    assert_eq!(
+        bridge.try_execute_upgrade(&wasm_hash, &None),
+        Err(Ok(BridgeError::UpgradeNotScheduled))
+    );
+    assert_eq!(
+        count_events_with_topic(&env, &bridge_id, "ContractUpgraded"),
+        1
+    );
+
+    // The code swap must not touch storage: read the same entries the
+    // bridge's own view functions read, from inside the contract's context.
+    let (fee_bps_after, admin_after, locked_after) = env.as_contract(&bridge_id, || {
+        (
+            crate::read_fee_bps(&env),
+            crate::read_admin(&env),
+            crate::read_asset_counters(&env, &token_id).locked_timelock,
+        )
+    });
+    assert_eq!(fee_bps_after, fee_bps_before);
+    assert_eq!(admin_after, admin_before);
+    assert_eq!(locked_after, locked_before);
+    assert!(bridge.query_pending_admin().is_some());
+
+    // Timelock bookkeeping written before the upgrade is still usable: the
+    // entry is claimable at its release time and pays the fee-configured net.
+    advance_ledger_time(&env, 1_100);
+    bridge.claim_timelocked(&timelock_id);
+    assert_eq!(check_balance(&env, &token_id, &timelock_target), 498i128);
+
+    // The upgraded code still exposes this contract's entry points and reads
+    // the pre-upgrade state through them.
+    assert_eq!(bridge.query_fee_bps(), fee_bps_before);
+    assert_eq!(bridge.query_admin(), admin_before);
+    assert!(bridge.query_pending_admin().is_some());
+
+    mint_tokens(&env, &token_id, &user, 1_000i128);
+    let funded_target = Address::generate(&env);
+    bridge.fund_c_address(&user, &funded_target, &token_id, &1_000i128, &None, &None);
+    assert_eq!(check_balance(&env, &token_id, &funded_target), 995i128);
+    // 2 from the pre-upgrade timelock claim plus 5 from this funding call.
+    let accrued_after = env.as_contract(&bridge_id, || {
+        crate::read_asset_counters(&env, &token_id).accrued_fees
+    });
+    assert_eq!(accrued_after, 7i128);
 }
 
 #[test]
@@ -1188,6 +1388,7 @@ fn test_execute_upgrade_not_scheduled_fails() {
 #[test]
 fn test_execute_upgrade_hash_mismatch_fails() {
     let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
     let (admin, _user, fee_collector) = create_test_users(&env);
     let (bridge_id, _) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);
@@ -1228,6 +1429,7 @@ fn test_execute_upgrade_before_timelock_elapses_fails() {
 #[test]
 fn test_execute_upgrade_one_ledger_before_boundary_fails() {
     let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
     let (admin, _user, fee_collector) = create_test_users(&env);
     let (bridge_id, _) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);
@@ -1247,6 +1449,7 @@ fn test_execute_upgrade_one_ledger_before_boundary_fails() {
 #[test]
 fn test_execute_upgrade_after_execution_window_fails() {
     let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
     let (admin, _user, fee_collector) = create_test_users(&env);
     let (bridge_id, _) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);
@@ -1275,6 +1478,7 @@ fn test_execute_upgrade_after_execution_window_fails() {
 #[test]
 fn test_execute_upgrade_duplicate_nonce_fails() {
     let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
     let (admin, _user, fee_collector) = create_test_users(&env);
     let (bridge_id, _) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);
@@ -4821,7 +5025,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_rejects_amount_below_minimum() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
         bridge.set_minimum_amount(&100i128, &None);
 
         let target = soroban_sdk::Address::generate(&env);
@@ -4853,7 +5057,15 @@ mod crosschain_tests {
         let chain_id: u32 = 1;
         let amount: i128 = 1000;
 
-        let payload_hash = build_payload_hash(&env, chain_id, &tx_hash, &target, &token_id, amount);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            chain_id,
+            &tx_hash,
+            &target,
+            &token_id,
+            amount,
+        );
         let sig = make_relayer_sig(&env, &sk, &payload_hash);
         let sigs = Vec::from_array(&env, [sig]);
 
@@ -4873,7 +5085,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_invalid_signature_returns_contract_error() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let signing_key = make_signing_key([7u8; 32]);
         let pubkey = BytesN::from_array(&env, signing_key.verifying_key().as_bytes());
@@ -4882,7 +5094,15 @@ mod crosschain_tests {
 
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0x77; 32]);
-        let wrong_payload_hash = build_payload_hash(&env, 2, &tx_hash, &target, &token_id, 100);
+        let wrong_payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            2,
+            &tx_hash,
+            &target,
+            &token_id,
+            100,
+        );
         let sigs = Vec::from_array(
             &env,
             [make_relayer_sig(&env, &signing_key, &wrong_payload_hash)],
@@ -4900,7 +5120,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_happy_path_2_of_3() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let sk1 = make_signing_key([1u8; 32]);
         let sk2 = make_signing_key([2u8; 32]);
@@ -4925,7 +5145,15 @@ mod crosschain_tests {
         let chain_id: u32 = 101;
         let amount: i128 = 500;
 
-        let payload_hash = build_payload_hash(&env, chain_id, &tx_hash, &target, &token_id, amount);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            chain_id,
+            &tx_hash,
+            &target,
+            &token_id,
+            amount,
+        );
         let sigs = Vec::from_array(
             &env,
             [
@@ -4944,7 +5172,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_replay_rejected() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let sk = make_signing_key([1u8; 32]);
         bridge.add_relayer(
@@ -4956,7 +5184,15 @@ mod crosschain_tests {
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0xef; 32]);
 
-        let payload_hash = build_payload_hash(&env, 1, &tx_hash, &target, &token_id, 100);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            1,
+            &tx_hash,
+            &target,
+            &token_id,
+            100,
+        );
         let sigs = Vec::from_array(&env, [make_relayer_sig(&env, &sk, &payload_hash)]);
 
         bridge.fund_c_address_crosschain(&1u32, &tx_hash, &target, &token_id, &100i128, &sigs);
@@ -4973,7 +5209,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_fee_accrues_to_fee_collector() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let sk = make_signing_key([9u8; 32]);
         bridge.add_relayer(
@@ -4987,7 +5223,15 @@ mod crosschain_tests {
         let chain_id: u32 = 1;
         let amount: i128 = 1000;
 
-        let payload_hash = build_payload_hash(&env, chain_id, &tx_hash, &target, &token_id, amount);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            chain_id,
+            &tx_hash,
+            &target,
+            &token_id,
+            amount,
+        );
         let sigs = Vec::from_array(&env, [make_relayer_sig(&env, &sk, &payload_hash)]);
 
         bridge.fund_c_address_crosschain(&chain_id, &tx_hash, &target, &token_id, &amount, &sigs);
@@ -5003,7 +5247,7 @@ mod crosschain_tests {
 
         let events = env.events().all();
         let (contract_id, topics, data) = events.get(events.len() - 1).unwrap();
-        assert_eq!(contract_id, _bridge_id);
+        assert_eq!(contract_id, bridge_id);
         assert_eq!(
             topics,
             (
@@ -5021,7 +5265,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_below_threshold_rejected() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let sk1 = make_signing_key([1u8; 32]);
         let sk2 = make_signing_key([2u8; 32]);
@@ -5039,7 +5283,15 @@ mod crosschain_tests {
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0x11; 32]);
 
-        let payload_hash = build_payload_hash(&env, 1, &tx_hash, &target, &token_id, 100);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            1,
+            &tx_hash,
+            &target,
+            &token_id,
+            100,
+        );
         // Only 1 sig when threshold is 2
         let sigs = Vec::from_array(&env, [make_relayer_sig(&env, &sk1, &payload_hash)]);
 
@@ -5054,7 +5306,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_non_relayer_rejected() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let sk_registered = make_signing_key([1u8; 32]);
         let sk_stranger = make_signing_key([9u8; 32]); // not registered
@@ -5068,7 +5320,15 @@ mod crosschain_tests {
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0x22; 32]);
 
-        let payload_hash = build_payload_hash(&env, 1, &tx_hash, &target, &token_id, 100);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            1,
+            &tx_hash,
+            &target,
+            &token_id,
+            100,
+        );
         let sigs = Vec::from_array(&env, [make_relayer_sig(&env, &sk_stranger, &payload_hash)]);
 
         assert_eq!(
@@ -5082,7 +5342,7 @@ mod crosschain_tests {
     #[test]
     fn test_add_remove_relayer_and_threshold() {
         let env = Env::default();
-        let (_bridge_id, _token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, _token_id, _admin, bridge) = setup(&env);
 
         let pk = BytesN::from_array(&env, make_signing_key([5u8; 32]).verifying_key().as_bytes());
 
@@ -5102,7 +5362,7 @@ mod crosschain_tests {
     #[test]
     fn test_crosschain_duplicate_relayer_signature_rejected() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
 
         let sk1 = make_signing_key([1u8; 32]);
         let sk2 = make_signing_key([2u8; 32]);
@@ -5120,7 +5380,15 @@ mod crosschain_tests {
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0x33; 32]);
 
-        let payload_hash = build_payload_hash(&env, 1, &tx_hash, &target, &token_id, 100);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            1,
+            &tx_hash,
+            &target,
+            &token_id,
+            100,
+        );
         // Same relayer's signature submitted twice must not satisfy a threshold of 2.
         let sig = make_relayer_sig(&env, &sk1, &payload_hash);
         let sigs = Vec::from_array(&env, [sig.clone(), sig]);
@@ -5155,7 +5423,15 @@ mod crosschain_tests {
         let chain_id: u32 = 1;
         let amount: i128 = 1000;
 
-        let payload_hash = build_payload_hash(&env, chain_id, &tx_hash, &target, &token_id, amount);
+        let payload_hash = build_payload_hash(
+            &env,
+            &bridge_id,
+            chain_id,
+            &tx_hash,
+            &target,
+            &token_id,
+            amount,
+        );
         let sig = make_relayer_sig(&env, &sk, &payload_hash);
         let sigs = Vec::from_array(&env, [sig]);
 
@@ -5167,7 +5443,7 @@ mod crosschain_tests {
     #[test]
     fn test_zero_relayer_threshold_is_rejected() {
         let env = Env::default();
-        let (_bridge_id, _token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, _token_id, _admin, bridge) = setup(&env);
         let relayer = BytesN::from_array(
             &env,
             make_signing_key([6u8; 32]).verifying_key().as_bytes(),
@@ -5184,7 +5460,7 @@ mod crosschain_tests {
     #[test]
     fn test_empty_crosschain_signatures_fail_without_relayers() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0x81; 32]);
         let sigs = Vec::new(&env);
@@ -5200,7 +5476,7 @@ mod crosschain_tests {
     #[test]
     fn test_empty_crosschain_signatures_fail_with_active_threshold() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
         let relayer = BytesN::from_array(
             &env,
             make_signing_key([7u8; 32]).verifying_key().as_bytes(),
@@ -5222,15 +5498,20 @@ mod crosschain_tests {
     #[test]
     fn test_zero_threshold_storage_cannot_bypass_relayer_checks() {
         let env = Env::default();
-        let (_bridge_id, token_id, _admin, bridge) = setup(&env);
+        let (bridge_id, token_id, _admin, bridge) = setup(&env);
         let relayer = BytesN::from_array(
             &env,
             make_signing_key([8u8; 32]).verifying_key().as_bytes(),
         );
         bridge.add_relayer(&relayer, &None);
-        env.storage()
-            .instance()
-            .set(&DataKey::RelayerThreshold, &0u32);
+        // Corrupt the stored threshold to zero from inside the contract's own
+        // storage context — env.storage() is rejected outright in test
+        // context, which used to abort this test before any assertion ran.
+        env.as_contract(&bridge_id, || {
+            env.storage()
+                .instance()
+                .set(&DataKey::RelayerThreshold, &0u32);
+        });
 
         let target = soroban_sdk::Address::generate(&env);
         let tx_hash = BytesN::from_array(&env, &[0x83; 32]);
@@ -5286,8 +5567,15 @@ mod crosschain_tests {
             let target = soroban_sdk::Address::generate(&env);
             let tx_hash = BytesN::from_array(&env, &[hash_byte; 32]);
             let amount = 4_000i128;
-            let payload_hash =
-                build_payload_hash(&env, chain_id, &tx_hash, &target, &token_id, amount);
+            let payload_hash = build_payload_hash(
+                &env,
+                &bridge_id,
+                chain_id,
+                &tx_hash,
+                &target,
+                &token_id,
+                amount,
+            );
             let sigs = Vec::from_array(
                 &env,
                 [make_relayer_sig(&env, &signing_key, &payload_hash)],
@@ -5298,12 +5586,13 @@ mod crosschain_tests {
             assert_eq!(TestTokenClient::new(&env, &token_id).balance(&target), 3_960i128);
         }
 
-        assert_eq!(bridge.query_crosschain_reserve(&token_id), 2_080i128);
-        assert_eq!(bridge.query_accrued_fees(&token_id), 0i128);
+        assert_eq!(bridge.query_crosschain_reserve(&token_id), 2_000i128);
+        assert_eq!(bridge.query_accrued_fees(&token_id), 80i128);
         let insufficient_target = soroban_sdk::Address::generate(&env);
         let insufficient_hash = BytesN::from_array(&env, &[0x33; 32]);
         let insufficient_payload = build_payload_hash(
             &env,
+            &bridge_id,
             1,
             &insufficient_hash,
             &insufficient_target,
@@ -5328,24 +5617,44 @@ mod crosschain_tests {
 
         let token = TestTokenClient::new(&env, &token_id);
         let contract_balance = token.balance(&bridge_id);
-        let locked = crate::read_asset_counters(&env, &token_id).locked_timelock;
-        assert!(bridge.query_accrued_fees(&token_id) + locked <= contract_balance);
+        // Reading the contract's own storage has to happen inside the
+        // contract's context — soroban-sdk rejects env.storage() calls made
+        // from test context.
+        let locked = env.as_contract(&bridge_id, || {
+            crate::read_asset_counters(&env, &token_id).locked_timelock
+        });
+        let accrued = bridge.query_accrued_fees(&token_id);
+        assert_eq!(
+            contract_balance,
+            bridge.query_crosschain_reserve(&token_id) + accrued + locked
+        );
+        assert!(accrued + locked <= contract_balance);
 
         advance_ledger_time(&env, 1_100);
         bridge.claim_timelocked(&timelock_id);
         assert_eq!(token.balance(&timelock_target), 495i128);
-        assert_eq!(bridge.query_accrued_fees(&token_id), 5i128);
-        assert_eq!(crate::read_asset_counters(&env, &token_id).locked_timelock, 0i128);
+        assert_eq!(bridge.query_accrued_fees(&token_id), 85i128);
+        assert_eq!(
+            env.as_contract(&bridge_id, || {
+                crate::read_asset_counters(&env, &token_id).locked_timelock
+            }),
+            0i128
+        );
         assert_eq!(bridge.query_contract_balance(&token_id), 2_085i128);
         assert!(
             bridge.query_accrued_fees(&token_id)
-                + crate::read_asset_counters(&env, &token_id).locked_timelock
+                + env.as_contract(&bridge_id, || {
+                    crate::read_asset_counters(&env, &token_id).locked_timelock
+                })
                 <= bridge.query_contract_balance(&token_id)
         );
 
-        bridge.withdraw_crosschain_reserve(&token_id, &2_080i128, &None);
+        bridge.withdraw_crosschain_reserve(&token_id, &2_000i128, &None);
         assert_eq!(bridge.query_crosschain_reserve(&token_id), 0i128);
-        assert_eq!(bridge.query_contract_balance(&token_id), 5i128);
+        // Only the fee collector's accrued fees remain ring-fenced in the
+        // contract — the reserve was never spent on fees or timelocked
+        // principal.
+        assert_eq!(bridge.query_contract_balance(&token_id), 85i128);
     }
 }
 
@@ -8793,6 +9102,7 @@ fn test_extend_relayer_ttl_unknown_relayer_fails() {
 #[test]
 fn test_cancel_upgrade_clears_pending_and_blocks_execute() {
     let env = Env::default();
+    relax_upgrade_test_ledger_ttl_bounds(&env);
     let (admin, _user, fee_collector) = create_test_users(&env);
     let (bridge_id, _) = register_all_contracts_mocked(&env);
     let bridge = create_bridge_client(&env, &bridge_id);

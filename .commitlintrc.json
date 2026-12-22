@@ -24,7 +24,6 @@
     "subject-case": [2, "never", ["upper-case"]],
     "subject-empty": [2, "never"],
     "subject-full-stop": [2, "never", "."],
-    "subject-period": [2, "never", "."],
     "body-leading-blank": [2, "always"],
     "footer-leading-blank": [2, "always"],
     "footer-max-line-length": [2, "always", 100],
