@@ -6,6 +6,17 @@ A Soroban smart contract + TypeScript SDK that lets anyone fund a Soroban smart 
 
 ## Architecture
 
+Recent contract extensions: [configurable reveal delay](docs/commit-reveal-delay.md),
+[timelocks by beneficiary](docs/timelock-beneficiary-index.md),
+[commitments by source](docs/commitment-source-index.md), and
+[optional asset metadata](docs/asset-metadata.md).
+
+Asset metadata is optional: legacy `add_asset(asset, nonce)` calls still work.
+Use `add_asset_with_metadata(asset, Some(AssetMetadata { symbol, decimals }), nonce)`
+to set it at registration, `set_asset_metadata` to update/clear it (admin only),
+and `query_asset_metadata` to read it. Symbols are limited to 1–32 bytes and
+decimals to 0–18; all payment amounts remain raw token units.
+
 ```mermaid
 graph TD
     User["User\n(G-address / CEX / Card)"]
