@@ -7412,3 +7412,9 @@ mod explicit_auth_tests;
 
 #[cfg(test)]
 mod smoke_tests;
+
+#[cfg(test)]
+mod commit_reveal_fuzz_tests;
+
+#[cfg(test)]
+mod ttl_expiry_tests;
