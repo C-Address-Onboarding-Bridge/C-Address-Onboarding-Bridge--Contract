@@ -22,6 +22,7 @@
  */
 
 import { rpc, scValToNative } from '@stellar/stellar-sdk';
+import { AbortError } from './abort';
 
 // ---------------------------------------------------------------------------
 // Event payload types
@@ -691,5 +692,220 @@ export class EventSubscriber {
         try { cb(err); } catch { /* isolate handler errors */ }
       }
     }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Paginated event queries (#1298)
+// ---------------------------------------------------------------------------
+
+/** Filter for {@link eventsIterator}: which contract events to page through. */
+export interface EventsIteratorFilter {
+  /** Contract IDs to include. Defaults to the iterator's `contractId`. */
+  contractIds?: string[];
+  /** Optional topic filter, passed through to `getEvents` verbatim. */
+  topics?: string[][];
+  /** Ledger to start scanning from when no `cursor` is given. */
+  startLedger?: number;
+  /** Paging token to resume from. Takes precedence over `startLedger`. */
+  cursor?: string;
+  /** Maximum events per page. @default 100 */
+  limit?: number;
+  /** Stop after this many events have been yielded. */
+  maxEvents?: number;
+  /** Abort the iteration; rejects with an {@link AbortError}. */
+  signal?: AbortSignal;
+}
+
+/** Options for {@link eventsIterator}. */
+export interface EventsIteratorOptions extends EventsIteratorFilter {
+  /** Contract ID used when `filter.contractIds` is omitted. */
+  contractId?: string;
+  /** Soroban RPC URL. */
+  rpcUrl: string;
+  /** Allow plain HTTP RPC connections (local development only). */
+  allowHttp?: boolean;
+  /** Pre-built RPC server, mainly for tests. Overrides `rpcUrl`. */
+  server?: rpc.Server;
+}
+
+/**
+ * Lazily page through `getEvents` results, yielding one decoded event at a
+ * time.
+ *
+ * Pages are fetched only when the consumer asks for the next event, so a slow
+ * consumer naturally applies backpressure — no page is requested while the
+ * previous one still has unyielded events. Breaking out of a `for await` loop
+ * stops fetching immediately.
+ *
+ * Cursor expiry: when the RPC rejects a request that carried a cursor (the
+ * cursor has aged out of the ledger window), the iterator restarts from the
+ * latest ledger and continues, so a long-running consumer does not fail.
+ */
+export async function* eventsIterator(
+  options: EventsIteratorOptions,
+): AsyncGenerator<BridgeEventPayload, void, void> {
+  const server = options.server ?? new rpc.Server(options.rpcUrl, { allowHttp: options.allowHttp });
+  const limit = options.limit ?? 100;
+  const contractIds = options.contractIds ?? (options.contractId ? [options.contractId] : undefined);
+
+  let cursor: string | undefined = options.cursor;
+  let startLedger: number | undefined = options.startLedger;
+  let yielded = 0;
+  let restarted = false;
+
+  while (true) {
+    if (options.signal?.aborted) throw new AbortError(options.signal.reason);
+    if (options.maxEvents !== undefined && yielded >= options.maxEvents) return;
+
+    const params: rpc.Server.GetEventsRequest = {
+      filters: [
+        {
+          type: 'contract',
+          ...(contractIds ? { contractIds } : {}),
+          ...(options.topics ? { topics: options.topics } : {}),
+        },
+      ],
+      limit,
+    };
+
+    if (cursor) {
+      params.cursor = cursor;
+    } else if (startLedger !== undefined) {
+      params.startLedger = startLedger;
+    } else {
+      const latest = await server.getLatestLedger();
+      params.startLedger = latest.sequence;
+    }
+
+    let response: rpc.Api.GetEventsResponse;
+    try {
+      response = await server.getEvents(params);
+    } catch (err) {
+      // Cursor expiry: the RPC rejects a stale cursor. Restart once from the
+      // current ledger tip instead of failing the whole iteration.
+      if (params.cursor && !restarted) {
+        restarted = true;
+        cursor = undefined;
+        startLedger = undefined;
+        continue;
+      }
+      throw err;
+    }
+
+    const events = response.events ?? [];
+    for (const raw of events) {
+      if (options.signal?.aborted) throw new AbortError(options.signal.reason);
+      const payload = parseBridgeEvent(raw);
+      if (payload) {
+        yielded += 1;
+        yield payload;
+        if (options.maxEvents !== undefined && yielded >= options.maxEvents) return;
+      }
+      if (raw.pagingToken) cursor = raw.pagingToken;
+    }
+
+    if (events.length === 0) {
+      const cursorFromResponse = (response as unknown as { cursor?: unknown }).cursor;
+      if (typeof cursorFromResponse === 'string' && cursorFromResponse.length > 0) {
+        cursor = cursorFromResponse;
+      } else if (typeof response.latestLedger === 'number' && response.latestLedger > 0) {
+        startLedger = response.latestLedger + 1;
+        cursor = undefined;
+      }
+      return;
+    }
+
+    if (events.length < limit) return;
+  }
+}
+
+/** Decode a raw RPC event into a typed bridge payload (shared by the iterator). */
+function parseBridgeEvent(raw: rpc.Api.EventResponse): BridgeEventPayload | null {
+  try {
+    const topics = raw.topic.map((t) => scValToNative(t));
+    const value = scValToNative(raw.value);
+    const ledger = raw.ledger;
+    const pagingToken = raw.pagingToken;
+    const name = typeof topics[0] === 'string' ? topics[0] : String(topics[0]);
+
+    switch (name) {
+      case 'CAddressFunded': {
+        const [amount, fee] = Array.isArray(value) ? value.map(String) : [String(value), '0'];
+        return {
+          name: 'CAddressFunded',
+          asset: String(topics[1] ?? ''),
+          source: String(topics[2] ?? ''),
+          target: String(topics[3] ?? ''),
+          amount,
+          fee,
+          ledger,
+          pagingToken,
+        } satisfies CAddressFundedEvent;
+      }
+      case 'FeesWithdrawn': {
+        const [amount] = Array.isArray(value) ? value.map(String) : [String(value)];
+        return {
+          name: 'FeesWithdrawn',
+          feeCollector: String(topics[1] ?? ''),
+          amount,
+          asset: String(topics[2] ?? ''),
+          ledger,
+          pagingToken,
+        } satisfies FeesWithdrawnEvent;
+      }
+      case 'AdminProposed':
+        return {
+          name: 'AdminProposed',
+          from: String(topics[1] ?? ''),
+          to: String(topics[2] ?? ''),
+          ledger,
+          pagingToken,
+        } satisfies AdminProposedEvent;
+      case 'AdminTransferred':
+        return {
+          name: 'AdminTransferred',
+          from: String(topics[1] ?? ''),
+          to: String(topics[2] ?? ''),
+          ledger,
+          pagingToken,
+        } satisfies AdminTransferredEvent;
+      case 'FeeCollectorTransferProposed':
+        return {
+          name: 'FeeCollectorTransferProposed',
+          admin: String(topics[1] ?? ''),
+          newCollector: String(topics[2] ?? ''),
+          ledger,
+          pagingToken,
+        } satisfies FeeCollectorTransferProposedEvent;
+      case 'FeeCollectorTransferred':
+        return {
+          name: 'FeeCollectorTransferred',
+          from: String(topics[1] ?? ''),
+          to: String(topics[2] ?? ''),
+          ledger,
+          pagingToken,
+        } satisfies FeeCollectorTransferredEvent;
+      case 'MetaFundExecuted': {
+        const [amount, fee, nonce] = Array.isArray(value)
+          ? value.map(String)
+          : [String(value), '0', '0'];
+        return {
+          name: 'MetaFundExecuted',
+          asset: String(topics[1] ?? ''),
+          source: String(topics[2] ?? ''),
+          target: String(topics[3] ?? ''),
+          amount,
+          fee,
+          nonce,
+          ledger,
+          pagingToken,
+        } satisfies MetaFundExecutedEvent;
+      }
+      default:
+        return { name, topics, value, ledger, pagingToken } satisfies GenericBridgeEvent;
+    }
+  } catch {
+    return null;
   }
 }
