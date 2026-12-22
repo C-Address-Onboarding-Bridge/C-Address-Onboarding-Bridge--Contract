@@ -151,6 +151,55 @@ impl Database {
         Ok(())
     }
 
+    /// Persist `last_ledger` and `last_cursor` together in one transaction.
+    ///
+    /// `set_last_ledger` and `set_last_cursor` used to be called back to
+    /// back from the poller; a crash between the two could commit the
+    /// advanced ledger without the matching cursor, which made the next
+    /// poll resume from `last_ledger + 1` and skip whatever remained of
+    /// that ledger beyond the lost cursor (#1146). Doing both writes in one
+    /// transaction closes that window: either both land or neither does.
+    ///
+    /// `cursor = None` clears `last_cursor` (e.g. when progress is being
+    /// recorded as a plain ledger number with no RPC pagination cursor to
+    /// preserve, such as the #1147 quiet-contract catch-up and
+    /// out-of-range-recovery paths).
+    pub async fn set_ledger_progress(
+        &self,
+        ledger: i64,
+        cursor: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO indexer_state (key, value) VALUES ('last_ledger', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = ?1",
+        )
+        .bind(ledger.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        match cursor {
+            Some(c) => {
+                sqlx::query(
+                    "INSERT INTO indexer_state (key, value) VALUES ('last_cursor', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                )
+                .bind(c)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM indexer_state WHERE key = 'last_cursor'")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Insert an event, ignoring it if its id was already indexed.
     ///
     /// Returns `true` when a new row was written and `false` when the event was
