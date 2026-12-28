@@ -4,6 +4,10 @@ use crate::{
 };
 
 use ed25519_dalek::{Signer, SigningKey};
+mod issue_1249;
+mod issue_1250;
+mod issue_1251;
+mod issue_1252;
 use soroban_sdk::{
     contract, contractimpl, contracttype,
     testutils::{

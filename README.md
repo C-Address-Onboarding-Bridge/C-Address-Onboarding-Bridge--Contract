@@ -23,6 +23,11 @@ See [Sponsored funding with fee-bump transactions](docs/fee-bump-funding.md) for
 
 ## Architecture
 
+Recent contract extensions: [loyalty tier multipliers](docs/loyalty-tier-multipliers.md),
+[atomic relayer rotation](docs/relayer-rotation.md),
+[reserve watermark events](docs/reserve-watermarks.md), and
+[expired commitment cleanup](docs/commitment-garbage-collection.md).
+
 ```mermaid
 graph TD
     User["User\n(G-address / CEX / Card)"]
