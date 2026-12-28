@@ -122,7 +122,8 @@ export { NETWORKS, getNetwork, NetworkConfigError } from './networks';
 export type { NetworkBridgeConfig, NetworkName, NetworkOverrides, NetworkPreset } from './networks';
 
 // Issue #57: Event subscription
-export { EventSubscriber } from './events';
+export { EventSubscriber, eventsIterator } from './events';
+export type { EventsIteratorFilter, EventsIteratorOptions } from './events';
 export type {
   BridgeEventName,
   BridgeEventPayload,
