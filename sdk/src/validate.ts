@@ -14,7 +14,7 @@ import { StrKey } from '@stellar/stellar-sdk';
  * Assert that `address` is a valid Stellar G-address (Ed25519 public key,
  * starts with the letter `G`).
  *
- * Throws an {@link Error} with a descriptive message including `field` if
+ * Throws an `Error` with a descriptive message including `field` if
  * validation fails.
  *
  * @param address - The address string to validate.
@@ -57,7 +57,7 @@ export function assertAddress(address: string, field: string): void {
  * Assert that `address` is a valid Stellar contract address (C-address,
  * starts with the letter `C`).
  *
- * Throws an {@link Error} with a descriptive message including `field` if
+ * Throws an `Error` with a descriptive message including `field` if
  * validation fails.
  *
  * @param address - The address string to validate.
@@ -84,7 +84,7 @@ export function assertContractAddress(address: string, field: string): void {
  * Assert that `pubkeyHex` is a valid 32-byte Ed25519 public key as a lowercase
  * hex string (64 hex characters).
  *
- * Throws an {@link Error} with a descriptive message including `field` if
+ * Throws an `Error` with a descriptive message including `field` if
  * validation fails.
  *
  * @param pubkeyHex - The hex-encoded public key to validate.

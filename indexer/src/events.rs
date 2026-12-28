@@ -9,12 +9,25 @@ pub struct IndexedEvent {
     pub tx_hash: String,
     pub timestamp: String,
     pub data: serde_json::Value,
+    /// The Soroban RPC's own event id/pagingToken (ledger-tx-op-event), used
+    /// to reconstruct true on-chain order within a ledger and as a stable
+    /// pagination sort key. `None` for events parsed from fixtures/tests that
+    /// predate the RPC `id` field (#1150) - see `events` default fallback
+    /// ordering in `Database::list_events_page`.
+    pub rpc_order: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct EventQuery {
     pub limit: Option<i64>,
     pub offset: Option<i64>,
+    /// Opaque keyset-pagination cursor (#1150): "give me events after this
+    /// exact position" instead of "skip N rows". Stable under concurrent
+    /// inserts and ties on `ledger_sequence`, unlike `offset`. Takes priority
+    /// over `offset` when both are given. Each page of
+    /// `Database::list_events_page`'s response carries the cursor to pass as
+    /// `after` for the next page.
+    pub after: Option<String>,
 }
 
 /// Hard ceiling on `limit` for any paginated route. SQLite treats a negative

@@ -258,11 +258,37 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "status": "ok" }))
 }
 
+/// Wraps a page of events with the opaque cursor to pass as `after` to fetch
+/// the next page, when keyset pagination (`?after=`) was used. `None` when
+/// the page was empty (nothing further to page through).
+fn events_page_response(events: Vec<events::IndexedEvent>) -> serde_json::Value {
+    let next = events.last().map(db::Database::event_cursor);
+    serde_json::json!({ "events": events, "next": next })
+}
+
+/// Lists events, newest first (#1150).
+///
+/// `?after=<cursor>` uses stable keyset pagination (see
+/// [`db::Database::list_events_page`]) and returns `{ "events": [...],
+/// "next": <cursor or null> }`. Without `after`, falls back to the legacy
+/// `?offset=` behavior (a bare JSON array, unchanged) so existing callers of
+/// this route keep working exactly as before.
 async fn list_events(
     State(state): State<Arc<AppState>>,
     axum::extract::Query(params): axum::extract::Query<events::EventQuery>,
 ) -> impl IntoResponse {
     let limit = events::clamp_limit(params.limit, 50);
+
+    if let Some(after) = params.after.as_deref() {
+        return match state.db.list_events_page(limit, Some(after)).await {
+            Ok(events) => Json(events_page_response(events)).into_response(),
+            Err(e) => {
+                tracing::error!("failed to list events: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response()
+            }
+        };
+    }
+
     let offset = events::clamp_offset(params.offset);
     match state.db.list_events(limit, offset).await {
         Ok(events) => Json(events).into_response(),
@@ -273,12 +299,29 @@ async fn list_events(
     }
 }
 
+/// Same `after`-vs-`offset` behavior as [`list_events`], filtered to one
+/// `event_type` (#1150).
 async fn list_events_by_type(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(event_type): axum::extract::Path<String>,
     axum::extract::Query(params): axum::extract::Query<events::EventQuery>,
 ) -> impl IntoResponse {
     let limit = events::clamp_limit(params.limit, 50);
+
+    if let Some(after) = params.after.as_deref() {
+        return match state
+            .db
+            .list_events_by_type_page(&event_type, limit, Some(after))
+            .await
+        {
+            Ok(events) => Json(events_page_response(events)).into_response(),
+            Err(e) => {
+                tracing::error!("failed to list events by type: {e}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "db error").into_response()
+            }
+        };
+    }
+
     let offset = events::clamp_offset(params.offset);
     match state
         .db
@@ -464,6 +507,7 @@ mod tests {
                 tx_hash: format!("tx-{i}"),
                 timestamp: "2024-01-01T00:00:00Z".to_string(),
                 data: serde_json::json!({}),
+                rpc_order: None,
             })
             .await
             .expect("insert event");
@@ -495,6 +539,7 @@ mod tests {
             tx_hash: "tx-0".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         })
         .await
         .expect("insert event");
@@ -506,6 +551,7 @@ mod tests {
             tx_hash: "tx-1".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({}),
+            rpc_order: None,
         })
         .await
         .expect("insert event");
@@ -567,6 +613,42 @@ mod tests {
     async fn list_events_clamps_negative_offset() {
         let events = get_events("/api/events?offset=-5").await;
         assert_eq!(events.len(), 3);
+    }
+
+    /// #1150: `?after=` returns the `{ events, next }` envelope and pages
+    /// through every row exactly once via the returned cursor.
+    #[tokio::test]
+    async fn list_events_after_cursor_pages_through_all_events() {
+        async fn get_page(uri: &str) -> serde_json::Value {
+            let response = test_app()
+                .await
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .expect("request");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            serde_json::from_slice(&body).expect("json")
+        }
+
+        let page1 = get_page("/api/events?limit=2").await;
+        let page1_events = page1["events"].as_array().expect("events array");
+        assert_eq!(page1_events.len(), 2);
+        let next = page1["next"].as_str().expect("next cursor present");
+
+        let page2 = get_page(&format!("/api/events?limit=2&after={next}")).await;
+        let page2_events = page2["events"].as_array().expect("events array");
+        assert_eq!(page2_events.len(), 1, "the remaining event must be on page 2");
+
+        let page1_ids: std::collections::HashSet<_> =
+            page1_events.iter().map(|e| e["id"].clone()).collect();
+        let page2_ids: std::collections::HashSet<_> =
+            page2_events.iter().map(|e| e["id"].clone()).collect();
+        assert!(
+            page1_ids.is_disjoint(&page2_ids),
+            "pages must not overlap"
+        );
     }
 }
 

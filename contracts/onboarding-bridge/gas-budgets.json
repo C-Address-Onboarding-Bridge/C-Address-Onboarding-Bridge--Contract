@@ -1,0 +1,90 @@
+{
+  "$comment": "Per-function gas budgets enforced by .github/workflows/benchmark.yml via scripts/check-gas-budgets.js (#1279). Keys are <function>/<variant> exactly as tests/gas_benchmark.rs reports them. A measured value above its budget fails CI. To raise a budget, change it here in the same PR as the code that needs it and say why in the PR description; see docs/gas-budgets.md. null = not measured yet (reported, not enforced): fill with `node scripts/check-gas-budgets.js contracts/onboarding-bridge/gas-budgets.json benchmark_results.json --fill`.",
+  "headroom_percent": 10,
+  "budgets": {
+    "initialize/first_time": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "fund_c_address/minimum": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "fund_c_address/average": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "fund_c_address/maximum": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_fund_c_address/batch_1": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_fund_c_address/batch_5": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_fund_c_address/batch_10": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_fund_c_address/batch_50": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "set_fee_bps/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "withdraw_fees/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "query_fee_bps/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "query_balance/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "query_total_bridged/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "fund_c_address_timelocked/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "claim_timelocked/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_claim_timelocked/1": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_claim_timelocked/10": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "batch_claim_timelocked/25": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "commit_fund/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "reveal_fund/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    },
+    "fund_c_address/tiered_fee/default": {
+      "cpu_insns": null,
+      "mem_bytes": null
+    }
+  }
+}

@@ -16,5 +16,51 @@
   "rules": {
     "@typescript-eslint/no-explicit-any": "off",
     "@typescript-eslint/no-unused-vars": "off"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["src/**/*.ts"],
+      "excludedFiles": ["src/__tests__/**", "src/**/*.test.ts"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              { "name": "fs", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:fs", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "path", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:path", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "crypto", "message": "Node-only module: use globalThis.crypto (WebCrypto) instead." },
+              { "name": "node:crypto", "message": "Node-only module: use globalThis.crypto (WebCrypto) instead." },
+              { "name": "http", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:http", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "https", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:https", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "os", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:os", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "stream", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:stream", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "child_process", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:child_process", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "net", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:net", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "tls", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:tls", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "zlib", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:zlib", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "url", "message": "Node-only module: use the global URL/URLSearchParams instead." },
+              { "name": "node:url", "message": "Node-only module: use the global URL/URLSearchParams instead." },
+              { "name": "util", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:util", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "events", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." },
+              { "name": "node:events", "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." }
+            ],
+            "patterns": [
+              { "group": ["node:*"], "message": "Node-only module: not available in browser, React Native, Bun or Deno browser builds." }
+            ]
+          }
+        ]
+      }
+    }
+  ]
 }

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "c-address-onboarding-bridge-client"
+version = "0.1.0"
+description = "Minimal read-only Python client for the C-Address Onboarding Bridge contract"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = ["stellar-sdk>=9.0.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["onboarding_bridge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

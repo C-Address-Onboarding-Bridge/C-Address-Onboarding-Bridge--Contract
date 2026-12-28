@@ -62,6 +62,14 @@ jobs:
           PY
           cat benchmark_results.json
 
+      # Absolute per-function budgets (#1279). The comparison below allows 5%
+      # per PR, so small increases can pile up across PRs; this gate holds
+      # every function to a reviewed ceiling. See docs/gas-budgets.md.
+      - name: Check per-function gas budgets
+        run: |
+          node --test scripts/check-gas-budgets.test.js
+          node scripts/check-gas-budgets.js contracts/onboarding-bridge/gas-budgets.json benchmark_results.json
+
       - name: Download previous benchmark results
         uses: actions/cache/restore@v4
         with:

@@ -1,8 +1,52 @@
 use crate::events::IndexedEvent;
 use crate::webhook::{CreateSubscription, Subscription, WebhookDelivery};
+use base64::Engine;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{Sqlite, Transaction};
 use std::str::FromStr;
+
+/// Raw column tuple for an `events` row, in SELECT order:
+/// id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order.
+type EventRow = (
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+);
+
+/// Opaque keyset-pagination cursor for `/api/events` (#1150). Encodes the
+/// full stable sort key `(ledger_sequence, rpc_order, id)` of the last row
+/// already returned, so "give me the next page after this" is immune to the
+/// OFFSET-based races a non-unique, newest-first order has under concurrent
+/// inserts: an insert ahead of the cursor can't shift it, and `id` (unique)
+/// breaks every tie `ledger_sequence`/`rpc_order` leave unresolved.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EventCursor {
+    ledger_sequence: i64,
+    rpc_order: String,
+    id: String,
+}
+
+fn encode_event_cursor(ledger_sequence: i64, rpc_order: &Option<String>, id: &str) -> String {
+    let cursor = EventCursor {
+        ledger_sequence,
+        rpc_order: rpc_order.clone().unwrap_or_default(),
+        id: id.to_string(),
+    };
+    let json = serde_json::to_vec(&cursor).unwrap_or_default();
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+}
+
+fn decode_event_cursor(raw: &str) -> Option<EventCursor> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(raw)
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 /// Raw column tuple for a `subscriptions` row, in SELECT order:
 /// id, url, event_type, asset_filter, source_filter, target_filter, active, secret, created_at.
@@ -107,6 +151,55 @@ impl Database {
         Ok(())
     }
 
+    /// Persist `last_ledger` and `last_cursor` together in one transaction.
+    ///
+    /// `set_last_ledger` and `set_last_cursor` used to be called back to
+    /// back from the poller; a crash between the two could commit the
+    /// advanced ledger without the matching cursor, which made the next
+    /// poll resume from `last_ledger + 1` and skip whatever remained of
+    /// that ledger beyond the lost cursor (#1146). Doing both writes in one
+    /// transaction closes that window: either both land or neither does.
+    ///
+    /// `cursor = None` clears `last_cursor` (e.g. when progress is being
+    /// recorded as a plain ledger number with no RPC pagination cursor to
+    /// preserve, such as the #1147 quiet-contract catch-up and
+    /// out-of-range-recovery paths).
+    pub async fn set_ledger_progress(
+        &self,
+        ledger: i64,
+        cursor: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO indexer_state (key, value) VALUES ('last_ledger', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = ?1",
+        )
+        .bind(ledger.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        match cursor {
+            Some(c) => {
+                sqlx::query(
+                    "INSERT INTO indexer_state (key, value) VALUES ('last_cursor', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                )
+                .bind(c)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM indexer_state WHERE key = 'last_cursor'")
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Insert an event, ignoring it if its id was already indexed.
     ///
     /// Returns `true` when a new row was written and `false` when the event was
@@ -115,8 +208,8 @@ impl Database {
     pub async fn insert_event(&self, event: &IndexedEvent) -> Result<bool, sqlx::Error> {
         let data_str = serde_json::to_string(&event.data).unwrap_or_default();
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO events (id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO events (id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&event.id)
         .bind(&event.event_type)
@@ -125,6 +218,7 @@ impl Database {
         .bind(&event.tx_hash)
         .bind(&event.timestamp)
         .bind(&data_str)
+        .bind(&event.rpc_order)
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected() > 0)
@@ -149,8 +243,8 @@ impl Database {
 
         let data_str = serde_json::to_string(&event.data).unwrap_or_default();
         let result = sqlx::query(
-            "INSERT OR IGNORE INTO events (id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT OR IGNORE INTO events (id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(&event.id)
         .bind(&event.event_type)
@@ -159,6 +253,7 @@ impl Database {
         .bind(&event.tx_hash)
         .bind(&event.timestamp)
         .bind(&data_str)
+        .bind(&event.rpc_order)
         .execute(&mut *tx)
         .await?;
         let inserted = result.rows_affected() > 0;
@@ -239,13 +334,22 @@ impl Database {
         Ok(enqueued)
     }
 
+    /// Lists events, newest first, with legacy OFFSET-based pagination.
+    ///
+    /// Deprecated in favor of [`Database::list_events_page`] (#1150): OFFSET
+    /// over `ledger_sequence DESC` shifts under concurrent inserts (every
+    /// event the poller inserts moves older rows down one position), and
+    /// `ledger_sequence` is not unique so ties are broken in an unspecified
+    /// SQLite order. Kept only so existing `offset=`-based callers keep
+    /// working exactly as before; new callers should use `after` (see
+    /// `EventQuery::after`).
     pub async fn list_events(
         &self,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<IndexedEvent>, sqlx::Error> {
-        let rows: Vec<(String, String, i64, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
              FROM events ORDER BY ledger_sequence DESC LIMIT ?1 OFFSET ?2",
         )
         .bind(limit)
@@ -256,14 +360,17 @@ impl Database {
         Ok(rows.into_iter().map(row_to_event).collect())
     }
 
+    /// Lists events, newest first, with legacy OFFSET-based pagination.
+    /// Deprecated for the same reasons as [`Database::list_events`]; see
+    /// [`Database::list_events_by_type_page`].
     pub async fn list_events_by_type(
         &self,
         event_type: &str,
         limit: i64,
         offset: i64,
     ) -> Result<Vec<IndexedEvent>, sqlx::Error> {
-        let rows: Vec<(String, String, i64, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
              FROM events WHERE event_type = ?1 ORDER BY ledger_sequence DESC LIMIT ?2 OFFSET ?3",
         )
         .bind(event_type)
@@ -275,13 +382,110 @@ impl Database {
         Ok(rows.into_iter().map(row_to_event).collect())
     }
 
+    /// Lists events, newest first, using stable keyset pagination (#1150).
+    ///
+    /// `after` is an opaque cursor from a previous page's last event (see
+    /// [`Database::event_cursor`]); when `None`, returns the first page. The
+    /// sort key `(ledger_sequence, rpc_order, id)` is unique (via `id`), so
+    /// paging via "rows strictly after this exact key" is stable under
+    /// concurrent inserts and correctly orders ties within a ledger using the
+    /// RPC's own event ordering, unlike the non-unique `ledger_sequence DESC`
+    /// OFFSET pagination in [`Database::list_events`].
+    pub async fn list_events_page(
+        &self,
+        limit: i64,
+        after: Option<&str>,
+    ) -> Result<Vec<IndexedEvent>, sqlx::Error> {
+        let rows = match after.and_then(decode_event_cursor) {
+            Some(c) => {
+                sqlx::query_as::<_, EventRow>(
+                    "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
+                     FROM events
+                     WHERE (ledger_sequence, COALESCE(rpc_order, ''), id) < (?1, ?2, ?3)
+                     ORDER BY ledger_sequence DESC, COALESCE(rpc_order, '') DESC, id DESC
+                     LIMIT ?4",
+                )
+                .bind(c.ledger_sequence)
+                .bind(c.rpc_order)
+                .bind(c.id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, EventRow>(
+                    "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
+                     FROM events
+                     ORDER BY ledger_sequence DESC, COALESCE(rpc_order, '') DESC, id DESC
+                     LIMIT ?1",
+                )
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        Ok(rows.into_iter().map(row_to_event).collect())
+    }
+
+    /// Same as [`Database::list_events_page`], filtered to one `event_type`.
+    pub async fn list_events_by_type_page(
+        &self,
+        event_type: &str,
+        limit: i64,
+        after: Option<&str>,
+    ) -> Result<Vec<IndexedEvent>, sqlx::Error> {
+        let rows = match after.and_then(decode_event_cursor) {
+            Some(c) => {
+                sqlx::query_as::<_, EventRow>(
+                    "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
+                     FROM events
+                     WHERE event_type = ?1
+                       AND (ledger_sequence, COALESCE(rpc_order, ''), id) < (?2, ?3, ?4)
+                     ORDER BY ledger_sequence DESC, COALESCE(rpc_order, '') DESC, id DESC
+                     LIMIT ?5",
+                )
+                .bind(event_type)
+                .bind(c.ledger_sequence)
+                .bind(c.rpc_order)
+                .bind(c.id)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, EventRow>(
+                    "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
+                     FROM events
+                     WHERE event_type = ?1
+                     ORDER BY ledger_sequence DESC, COALESCE(rpc_order, '') DESC, id DESC
+                     LIMIT ?2",
+                )
+                .bind(event_type)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+
+        Ok(rows.into_iter().map(row_to_event).collect())
+    }
+
+    /// Builds the opaque `after` cursor for the page a caller just received,
+    /// from its last (oldest) event. `/api/events` and
+    /// `/api/events/:event_type` attach this to their response so the client
+    /// can request the next page without computing the sort key itself.
+    pub fn event_cursor(event: &IndexedEvent) -> String {
+        encode_event_cursor(event.ledger_sequence, &event.rpc_order, &event.id)
+    }
+
     pub async fn list_events_from_ledger(
         &self,
         from_ledger: i64,
         limit: i64,
     ) -> Result<Vec<IndexedEvent>, sqlx::Error> {
-        let rows: Vec<(String, String, i64, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data
+        let rows: Vec<EventRow> = sqlx::query_as(
+            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
              FROM events WHERE ledger_sequence >= ?1 ORDER BY ledger_sequence ASC LIMIT ?2",
         )
         .bind(from_ledger)
@@ -454,9 +658,9 @@ impl Database {
         let mut events: Vec<IndexedEvent> = Vec::new();
         if !event_ids.is_empty() {
             for id in event_ids {
-                let row: Option<(String, String, i64, String, String, String, String)> =
+                let row: Option<EventRow> =
                     sqlx::query_as(
-                        "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data
+                        "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
                          FROM events WHERE id = ?1",
                     )
                     .bind(id)
@@ -468,9 +672,9 @@ impl Database {
                 }
             }
         } else if let Some(from_ledger) = from_ledger {
-            let rows: Vec<(String, String, i64, String, String, String, String)> =
+            let rows: Vec<EventRow> =
                 sqlx::query_as(
-                    "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data
+                    "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
                      FROM events WHERE ledger_sequence >= ?1
                      ORDER BY ledger_sequence ASC LIMIT ?2",
                 )
@@ -605,8 +809,8 @@ impl Database {
     }
 
     pub async fn get_event_by_id(&self, id: &str) -> Result<Option<IndexedEvent>, sqlx::Error> {
-        let row: Option<(String, String, i64, String, String, String, String)> = sqlx::query_as(
-            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data
+        let row: Option<EventRow> = sqlx::query_as(
+            "SELECT id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order
              FROM events WHERE id = ?1",
         )
         .bind(id)
@@ -736,15 +940,7 @@ fn row_to_delivery(
 }
 
 fn row_to_event(
-    (id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data): (
-        String,
-        String,
-        i64,
-        String,
-        String,
-        String,
-        String,
-    ),
+    (id, event_type, ledger_sequence, contract_id, tx_hash, timestamp, data, rpc_order): EventRow,
 ) -> IndexedEvent {
     IndexedEvent {
         id,
@@ -754,6 +950,7 @@ fn row_to_event(
         tx_hash,
         timestamp,
         data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+        rpc_order,
     }
 }
 
@@ -779,6 +976,7 @@ mod tests {
             tx_hash: "deadbeef".to_string(),
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             data: serde_json::json!({ "amount": "1000" }),
+            rpc_order: None,
         }
     }
 
@@ -1083,5 +1281,116 @@ mod tests {
         );
         assert_eq!(rows[0].0, first.0, "replay must preserve the delivery_id");
         assert_eq!(rows[0].1, "pending", "replay must re-arm the delivery");
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #1150 - stable keyset pagination over (ledger_sequence, rpc_order, id)
+    // -----------------------------------------------------------------------
+
+    fn make_event_with_order(id: &str, ledger: i64, rpc_order: Option<&str>) -> IndexedEvent {
+        IndexedEvent {
+            id: id.to_string(),
+            event_type: "CAddressFunded".to_string(),
+            ledger_sequence: ledger,
+            contract_id: "CONTRACT_A".to_string(),
+            tx_hash: "deadbeef".to_string(),
+            timestamp: "2024-01-01T00:00:00Z".to_string(),
+            data: serde_json::json!({}),
+            rpc_order: rpc_order.map(str::to_string),
+        }
+    }
+
+    /// Two events sharing the same `ledger_sequence` must still page in a
+    /// deterministic order (by `rpc_order`, not an unspecified SQLite tie),
+    /// and paging via `after` must not skip or repeat either of them.
+    #[tokio::test]
+    async fn test_list_events_page_orders_ties_by_rpc_order() {
+        let db = setup_db().await;
+        db.insert_event(&make_event_with_order(
+            "evt-a",
+            100,
+            Some("0000000100-0000000001"),
+        ))
+        .await
+        .expect("insert a");
+        db.insert_event(&make_event_with_order(
+            "evt-b",
+            100,
+            Some("0000000100-0000000002"),
+        ))
+        .await
+        .expect("insert b");
+
+        let page1 = db.list_events_page(1, None).await.expect("page 1");
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, "evt-b", "higher rpc_order must sort first (newest-first)");
+
+        let cursor = Database::event_cursor(&page1[0]);
+        let page2 = db
+            .list_events_page(1, Some(&cursor))
+            .await
+            .expect("page 2");
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, "evt-a", "the next page must return the other tied event, not repeat or skip it");
+
+        let page3 = db
+            .list_events_page(1, Some(&Database::event_cursor(&page2[0])))
+            .await
+            .expect("page 3");
+        assert!(page3.is_empty(), "no events remain after both tied rows are paged through");
+    }
+
+    /// Inserting a new, newer event between two `after`-paginated calls must
+    /// not shift already-returned rows into the next page (the OFFSET race
+    /// this pagination style is meant to avoid).
+    #[tokio::test]
+    async fn test_list_events_page_stable_under_concurrent_insert() {
+        let db = setup_db().await;
+        db.insert_event(&make_event_with_order("evt-1", 100, Some("0000000100-0000000001")))
+            .await
+            .expect("insert 1");
+        db.insert_event(&make_event_with_order("evt-2", 101, Some("0000000101-0000000001")))
+            .await
+            .expect("insert 2");
+
+        let page1 = db.list_events_page(1, None).await.expect("page 1");
+        assert_eq!(page1[0].id, "evt-2");
+        let cursor = Database::event_cursor(&page1[0]);
+
+        // A newer event arrives between page 1 and page 2 being fetched.
+        db.insert_event(&make_event_with_order("evt-3", 102, Some("0000000102-0000000001")))
+            .await
+            .expect("insert 3 (concurrent)");
+
+        let page2 = db
+            .list_events_page(10, Some(&cursor))
+            .await
+            .expect("page 2");
+        assert_eq!(
+            page2.len(),
+            1,
+            "the concurrently-inserted newer event must not appear in or shift this page"
+        );
+        assert_eq!(page2[0].id, "evt-1");
+    }
+
+    /// `list_events_by_type_page` must apply the same stable cursor within a
+    /// single event type.
+    #[tokio::test]
+    async fn test_list_events_by_type_page_filters_and_pages() {
+        let db = setup_db().await;
+        db.insert_event(&make_event_with_order("evt-a", 100, Some("0000000100-0000000001")))
+            .await
+            .expect("insert a");
+        let mut other = make_event_with_order("evt-b", 101, Some("0000000101-0000000001"));
+        other.event_type = "FeesWithdrawn".to_string();
+        db.insert_event(&other).await.expect("insert b");
+
+        let page1 = db
+            .list_events_by_type_page("CAddressFunded", 10, None)
+            .await
+            .expect("page 1");
+        assert_eq!(page1.len(), 1);
+        assert_eq!(page1[0].id, "evt-a");
     }
 }

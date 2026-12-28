@@ -2,6 +2,14 @@
 
 This document describes the testing strategy and how to contribute tests to the C-Address Onboarding Bridge project.
 
+## CI coverage
+
+Every pull request runs the `Contract Coverage` job. It uses `cargo llvm-cov`
+with the onboarding bridge's `testutils` feature, writes the line coverage
+summary to the Actions job summary, and uploads both the LCOV file and HTML
+report as the `onboarding-bridge-coverage` artifact. Coverage is informational
+for now and does not gate merges.
+
 ## Table of Contents
 
 - [Contract Tests](#contract-tests)
