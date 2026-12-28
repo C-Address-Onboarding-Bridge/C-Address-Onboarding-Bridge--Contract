@@ -13,15 +13,18 @@ Local development environment for the C-Address Onboarding Bridge — Soroban sm
 |---|---|---|
 | Docker + Docker Compose | 24+ | [docs.docker.com](https://docs.docker.com/get-docker/) |
 | Node.js | 20 LTS | [nodejs.org](https://nodejs.org) or `nvm install 20` |
-| Rust + wasm32 targets | 1.84.0 (pinned by `rust-toolchain.toml`) | `curl https://sh.rustup.rs -sSf \| sh` |
+| Rust + wasm32 target | 1.88.0 (pinned by `rust-toolchain.toml`) | `curl https://sh.rustup.rs -sSf \| sh` |
 | Stellar CLI | latest | `cargo install --locked stellar-cli` |
 | Git | any | — |
 
-The repository's `rust-toolchain.toml` pins Rust 1.84.0 and configures both
-WASM targets. If you install them manually, target the pinned toolchain:
+The repository's `rust-toolchain.toml` pins Rust 1.88.0 and configures the
+`wasm32v1-none` target — the only one the Soroban VM actually supports as a
+deployable contract build (`wasm32-unknown-unknown` with Rust 1.82+ enables
+`reference-types`/`multi-value` WASM features the Soroban VM rejects). If
+you install the toolchain manually, target the pinned version:
 
 ```bash
-rustup target add --toolchain 1.84.0 wasm32-unknown-unknown wasm32v1-none
+rustup target add --toolchain 1.88.0 wasm32v1-none
 ```
 
 ---
@@ -111,7 +114,7 @@ docker compose down -v       # also wipe DB and Redis data
 ### Build the WASM
 
 ```bash
-cargo build -p onboarding-bridge --release --target wasm32-unknown-unknown
+cargo build -p onboarding-bridge --release --target wasm32v1-none
 ```
 
 ### Generate a local admin keypair
@@ -130,7 +133,7 @@ stellar keys address admin   # copy the G-address
   "adminSecretKey": "<output of: stellar keys show admin>",
   "feeCollectorPublicKey": "<another G-address>",
   "feeBps": 50,
-  "wasmPath": "./target/wasm32-unknown-unknown/release/onboarding_bridge.wasm"
+  "wasmPath": "./target/wasm32v1-none/release/onboarding_bridge.wasm"
 }
 ```
 

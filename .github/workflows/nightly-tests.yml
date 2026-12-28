@@ -1,0 +1,106 @@
+name: Nightly tests
+
+# Slow test jobs that don't belong on every PR:
+#  - mutation testing of fee and authorization code (#1273)
+#  - a longer relayer quorum fuzz run (#1276)
+
+on:
+  schedule:
+    - cron: '23 2 * * *' # daily 02:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  mutants:
+    name: Mutation tests (fee and auth)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      # Scope and timeouts come from .cargo/mutants.toml. Exit codes: 0 all
+      # caught, 2 some missed, 3 some timed out; anything else means the run
+      # itself is broken (e.g. the unmutated tests fail) and fails the job.
+      - name: Run cargo-mutants
+        run: |
+          set +e
+          cargo mutants -p onboarding-bridge --features testutils --no-shuffle -j 2
+          status=$?
+          echo "cargo-mutants exit status: $status"
+          case "$status" in 0|2|3) exit 0 ;; *) exit "$status" ;; esac
+
+      - name: Report surviving mutants
+        if: always() && hashFiles('mutants.out/outcomes.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Follow-up issues only from scheduled runs of the upstream repo.
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.repository_owner }}" = "C-Address-Onboarding-Bridge" ]; then
+            node scripts/report-mutants.js mutants.out --open-issues --max-issues 20
+          else
+            node scripts/report-mutants.js mutants.out
+          fi
+
+      - name: Upload mutants.out
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-out
+          path: mutants.out
+          if-no-files-found: ignore
+          retention-days: 30
+
+  relayer-quorum-fuzz:
+    name: Relayer quorum fuzz (bounded)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.88.0
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build tests
+        run: cargo test -p onboarding-bridge --features testutils --lib --no-run
+
+      # PR CI runs 64 random cases plus the seed corpus; nightly runs many
+      # more, stopping after 25 minutes. Reaching the time limit without a
+      # failure counts as a pass.
+      - name: Fuzz relayer quorum and signature verification
+        env:
+          PROPTEST_CASES: '20000'
+        run: |
+          set +e
+          timeout 25m cargo test -p onboarding-bridge --features testutils --lib relayer_quorum_fuzz_tests
+          status=$?
+          if [ "$status" -eq 124 ]; then
+            echo "::notice::Time budget reached with no failure."
+            exit 0
+          fi
+          exit "$status"

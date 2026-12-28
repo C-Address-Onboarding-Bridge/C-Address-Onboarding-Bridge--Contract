@@ -120,6 +120,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('https://sell.moonpay.com');
       expect(url).toContain('apiKey=mp_key');
       expect(url).toContain('cryptoCurrencyCode=XLM');
+      expect(url).toContain('baseCurrencyAmount=500');
       expect(url).toContain('baseCurrencyCode=USD');
       expect(url).toContain('walletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
       expect(url).toContain('refundWalletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
@@ -183,6 +184,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('https://global.transak.com');
       expect(url).toContain('isSellMode=true');
       expect(url).toContain('defaultCryptoCurrency=XLM');
+      expect(url).toContain('defaultCryptoAmount=300');
       expect(url).toContain('walletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
     });
 
@@ -243,6 +245,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('https://sell.ramp.network');
       expect(url).toContain('userAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
       expect(url).toContain('assetCode=XLM_stellar');
+      expect(url).toContain('swapAmount=1000');
     });
 
     it('works without api key', () => {
@@ -297,6 +300,7 @@ describe('OffRampIntegration', () => {
       expect(url).toContain('isSellMode=true');
       expect(url).toContain('walletAddress=' + encodeURIComponent(SOURCE_G_ADDRESS));
       expect(url).toContain('cryptoCurrency=USDC');
+      expect(url).toContain('coinAmount=2000');
     });
   });
 
@@ -607,9 +611,10 @@ describe('OffRampIntegration', () => {
       expect(() => offramp.compareProviders('0', 'XLM', 'USD'))
         .toThrow(/amount must be a well-formed positive numeric string/);
 
-      // Very large amount - floating point precision may vary
+      // Very large amount - exceeds MoonPay's configured maxAmount ('50000'),
+      // so compareProviders correctly excludes it from the comparison (#693).
       let comparison = offramp.compareProviders('999999999', 'XLM', 'USD');
-      expect(parseFloat(comparison.moonpay?.feeAmount || '0')).toBeCloseTo(44999999.96, 1);
+      expect(comparison.moonpay).toBeUndefined();
       
       // Decimal amount
       comparison = offramp.compareProviders('100.50', 'XLM', 'USD');

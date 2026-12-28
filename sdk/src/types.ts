@@ -10,7 +10,7 @@
 
 import type { RpcRetryOptions } from './retry';
 import type { ObservabilityHooks } from './observability';
-import type { Keypair } from '@stellar/stellar-sdk';
+import type { Keypair, rpc } from '@stellar/stellar-sdk';
 
 // ---------------------------------------------------------------------------
 // SDK configuration
@@ -128,6 +128,34 @@ export interface BridgeConfig {
    * configured with a different reserve.
    */
   baseReserveStroops?: number | string;
+
+  /**
+   * Allow plain HTTP RPC connections.
+   *
+   * `@stellar/stellar-sdk` refuses `http://` URLs by default. Set this to
+   * `true` for local development or Docker Compose environments that expose
+   * the RPC over plain HTTP (e.g. `http://localhost:8000/soroban/rpc`).
+   *
+   * **Never set this in production** — always use HTTPS for public endpoints.
+   *
+   * @example
+   * ```ts
+   * const sdk = new OnboardingBridgeSDK({
+   *   rpcUrl: 'http://localhost:8000/soroban/rpc',
+   *   allowHttp: true,
+   *   // ...
+   * });
+   * ```
+   */
+  allowHttp?: boolean;
+
+  /**
+   * Additional options forwarded verbatim to the underlying `rpc.Server`
+   * constructor. Use this for advanced RPC configuration (custom fetch,
+   * headers, etc.). `allowHttp` takes precedence over `rpcOptions.allowHttp`
+   * when both are set.
+   */
+  rpcOptions?: rpc.Server.Options;
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +224,7 @@ export interface FundCAddressWithReferralOptions extends FundCOptions {
   referrer?: string;
 }
 
+/** Options for {@link OnboardingBridgeSDK.commitFund}: the funding values with the amount hidden in `amountHash`. */
 export interface CommitFundOptions extends Omit<FundCOptions, 'amount'> {
   /** Domain-separated commitment produced by `computeCommitmentHash`. */
   amountHash: string;
@@ -212,6 +241,7 @@ export interface RevealFundOptions extends FundCOptions {
   nonce: string | number | bigint;
 }
 
+/** A stored funding commitment, as returned by {@link OnboardingBridgeSDK.queryCommitment}. Field names follow the contract. */
 export interface CommitmentEntry {
   source: string;
   target: string;
@@ -222,11 +252,13 @@ export interface CommitmentEntry {
   revealed: boolean;
 }
 
+/** Loyalty token configuration, as returned by {@link OnboardingBridgeSDK.queryLoyaltyToken}. */
 export interface LoyaltyToken {
   token: string;
   amount_per_fund: string | number | bigint;
 }
 
+/** A volume-based fee tier: `fee_bps` applies to sources whose bridged volume is within `[min_volume, max_volume]`. */
 export interface FeeTier {
   min_volume: string | number | bigint;
   max_volume: string | number | bigint;
@@ -370,7 +402,34 @@ export type BatchProgressCallback = (
   completed: number,
   total: number,
   txHash?: string,
+  chunk?: BatchChunkProgress,
 ) => void;
+
+/**
+ * Per-chunk detail passed as the fourth argument of {@link BatchProgressCallback}
+ * (#1291). Statuses are as of submission: with a nonce, a chunk is confirmed
+ * after the callback, so a later on-chain failure shows in the returned results.
+ */
+export interface BatchChunkProgress {
+  /** 0-based index of the chunk just sent. */
+  index: number;
+  /** Total number of chunks in the batch. */
+  count: number;
+  /** Position of this chunk's first recipient in the original `targets`. */
+  offset: number;
+  /** The recipients in this chunk. */
+  targets: string[];
+  /** Their amounts, as `bigint` stroops. */
+  amounts: bigint[];
+  /** This chunk's result. */
+  result: TransactionResult;
+  /** Partial results: every chunk sent so far, in order. */
+  results: TransactionResult[];
+  /** Indexes of the chunks sent so far that were accepted. */
+  succeeded: number[];
+  /** Indexes of the chunks sent so far that failed. */
+  failed: number[];
+}
 
 // ---------------------------------------------------------------------------
 // Admin operations
@@ -436,6 +495,7 @@ export interface ScheduleUpgradeOptions extends UpgradeOptions {
   nonce?: string | number | bigint;
 }
 
+/** Options for {@link OnboardingBridgeSDK.executeUpgrade}. */
 export interface ExecuteUpgradeOptions {
   /** 32-byte WASM hash expected to be pending, as a 64-character hex string. */
   expectedHash: string;
@@ -444,11 +504,13 @@ export interface ExecuteUpgradeOptions {
   nonce?: string | number | bigint;
 }
 
+/** Options for {@link OnboardingBridgeSDK.cancelUpgrade}. */
 export interface CancelUpgradeOptions {
   /** Optional admin nonce consumed by the contract. */
   nonce?: string | number | bigint;
 }
 
+/** A scheduled upgrade, as returned by {@link OnboardingBridgeSDK.queryPendingUpgrade}. */
 export interface PendingUpgrade {
   /** Pending 32-byte WASM hash as a 64-character hex string. */
   newWasmHash: string;
@@ -457,6 +519,18 @@ export interface PendingUpgrade {
   executableAfterLedger: number;
 
   /** Ledger sequence after which the scheduled upgrade can no longer execute. */
+  expiresAfterLedger: number;
+}
+
+/**
+ * A pending two-phase role handover (`propose_new_admin` /
+ * `propose_new_fee_collector`) that has not been accepted or cleared yet.
+ */
+export interface PendingTransfer {
+  /** Proposed successor's G-address. */
+  address: string;
+
+  /** Ledger sequence after which the proposal can no longer be accepted. */
   expiresAfterLedger: number;
 }
 
@@ -474,6 +548,7 @@ export interface MetaFundParams {
   deadline: string | number | bigint;
 }
 
+/** A signed meta-fund request for {@link OnboardingBridgeSDK.executeMetaFund}, as produced by {@link signMetaFund}. */
 export interface ExecuteMetaFundOptions {
   params: MetaFundParams;
   /** 32-byte Ed25519 public key as hex. */
@@ -766,6 +841,21 @@ export interface TransactionResult {
    * Absent when the transaction is pending or successful.
    */
   error?: string;
+
+  /**
+   * Numeric `BridgeError` discriminant (see `errors.ts`'s `BridgeErrorCode`
+   * and `contracts/onboarding-bridge/src/lib.rs`), parsed from `error` via
+   * `parseContractError`. Present only when `error` contained a recognizable
+   * `Error(Contract, #N)` code; absent for pre-submission validation errors,
+   * network errors, or error codes the SDK doesn't recognize.
+   */
+  errorCode?: number;
+
+  /**
+   * Name of the `BridgeError` variant corresponding to {@link errorCode}
+   * (e.g. `'SlippageExceeded'`). Present exactly when `errorCode` is.
+   */
+  errorName?: string;
 }
 
 /**
@@ -1068,37 +1158,37 @@ export interface AdminWriteOptions {
   nonce?: number | bigint;
 }
 
-/** Options for {@link OnboardingBridgeSDK.addToBlocklist}. */
+/** Options for the contract's `add_to_blocklist` call (the SDK has no wrapper for it yet). */
 export interface BlocklistOptions extends AdminWriteOptions {
   /** Address to add to the blocklist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.removeFromBlocklist}. */
+/** Options for the contract's `remove_from_blocklist` call (the SDK has no wrapper for it yet). */
 export interface RemoveFromBlocklistOptions extends AdminWriteOptions {
   /** Address to remove from the blocklist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.addToAllowlist}. */
+/** Options for the contract's `add_to_allowlist` call (the SDK has no wrapper for it yet). */
 export interface AllowlistOptions extends AdminWriteOptions {
   /** Address to add to the allowlist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.removeFromAllowlist}. */
+/** Options for the contract's `remove_from_allowlist` call (the SDK has no wrapper for it yet). */
 export interface RemoveFromAllowlistOptions extends AdminWriteOptions {
   /** Address to remove from the allowlist. */
   address: string;
 }
 
-/** Options for {@link OnboardingBridgeSDK.setAllowlistMode}. */
+/** Options for the contract's `set_allowlist_mode` call (the SDK has no wrapper for it yet). */
 export interface SetAllowlistModeOptions extends AdminWriteOptions {
   /** `true` to enable allowlist enforcement, `false` to disable it. */
   enabled: boolean;
 }
 
-/** Result of {@link OnboardingBridgeSDK.getAllowlistMode}. */
+/** Result of the contract's `query_allowlist_mode` call (the SDK has no wrapper for it yet). */
 export interface AllowlistMode {
   /** `true` when the contract only accepts allowlisted addresses. */
   enabled: boolean;

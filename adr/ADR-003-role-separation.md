@@ -31,6 +31,15 @@ This propose/accept pattern supersedes the original single-call `set_admin` and 
 
 ## Consequences
 
+### Guardian (issue #1243)
+
+An optional admin-managed guardian may call `guardian_pause()` only. The
+existing `pause(nonce)` remains the admin entrypoint. `set_guardian(Some(addr))`
+rotates the guardian; `set_guardian(None)` removes it. Guardian pauses emit
+`GuardianPaused` with the authorizing address, distinct from admin pauses.
+Unpause, configuration, upgrade and withdrawal still require their existing
+authorities. Assigning the guardian role does not grant any of those powers.
+
 **Positive:**
 - Compromising the fee collector key cannot alter contract configuration.
 - Compromising the admin key cannot directly drain fees (it can rotate the fee collector, but that's a detectable on-chain action).

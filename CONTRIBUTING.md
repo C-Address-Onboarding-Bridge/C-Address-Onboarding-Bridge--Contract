@@ -16,6 +16,10 @@ Thank you for your interest in contributing! This document outlines how to set u
 
 ## Development Environment Setup
 
+The complete storage footprint and TTL ownership policy is documented in
+[`docs/storage-ttl.md`](docs/storage-ttl.md). Update that table and its guard
+test whenever a `DataKey` variant is added.
+
 ### Prerequisites
 
 Ensure you have the following installed:
